@@ -15,6 +15,7 @@ pub fn apply_native_facts(
     apply_memorypack_value_encodings(wrappers, &native.memorypack_wires);
     apply_nested_formatter_encodings(unmanaged, wrappers, &native.nested_formatters);
     mark_union_bases(wrappers);
+    apply_union_keys(wrappers, &native.unions);
     for w in wrappers {
         w.members_from_wrapper_props = w.wire_order.clone();
     }
@@ -203,15 +204,12 @@ fn apply_nested_formatter_encodings(
     if nested_formatters.is_empty() {
         return;
     }
+    let idx = LeafFactIndex::new(nested_formatters);
     for w in wrappers {
-        let called = nested_formatters.get(&w.wrapper_type).or_else(|| {
-            w.formatter_type
-                .as_ref()
-                .and_then(|fmt| nested_formatters.get(fmt))
-        });
-        let Some(called) = called else {
+        let called = idx.collect_for(w);
+        if called.is_empty() {
             continue;
-        };
+        }
         for m in &mut w.wire_order {
             if wire::collection_elem(&m.ty).is_some()
                 || m.ty.starts_with("System.Nullable")
@@ -281,6 +279,31 @@ fn mark_union_bases(wrappers: &mut [WrapperSchema]) {
             if parents.contains(target) {
                 w.is_union_base = true;
             }
+        }
+    }
+}
+
+fn apply_union_keys(wrappers: &mut [WrapperSchema], unions: &[native::UnionTable]) {
+    if unions.is_empty() {
+        return;
+    }
+    let mut by_key: HashMap<&str, &str> = HashMap::new();
+    for u in unions {
+        by_key.insert(u.static_type.as_str(), u.static_type.as_str());
+        if !u.wrapper_type.is_empty() {
+            by_key
+                .entry(u.wrapper_type.as_str())
+                .or_insert(u.static_type.as_str());
+        }
+    }
+    for w in wrappers {
+        let key = w
+            .target_type
+            .as_deref()
+            .and_then(|t| by_key.get(t).copied())
+            .or_else(|| by_key.get(w.wrapper_type.as_str()).copied());
+        if let Some(k) = key {
+            w.union_key = Some(k.to_string());
         }
     }
 }

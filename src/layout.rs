@@ -46,6 +46,8 @@ pub struct UnmanagedLayout {
     pub instance_size: i32,
     pub native_size: i32,
     pub payload_size: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<i32>,
     pub blittable: bool,
     pub fields: Vec<UnmanagedField>,
     pub status: UnmanagedStatus,
@@ -172,7 +174,11 @@ pub fn collect_layouts(ctx: &mut Il2CppContext<'_>, referenced: &HashSet<String>
     // Roots are wrapper wire names. Instance fields of those layouts name
     // further unmanaged valuetypes (BezierKnot -> float3/quaternion -> float4)
     // that never appear on a wire. Close that set before emitting.
-    let closed_refs = close_exported_unmanaged_dependencies(ctx, &memcpy_ok, referenced);
+    let mut expanded_refs = referenced.clone();
+    if expanded_refs.contains("UnityEngine.AnimationCurve") {
+        expanded_refs.insert("UnityEngine.Keyframe".into());
+    }
+    let closed_refs = close_exported_unmanaged_dependencies(ctx, &memcpy_ok, &expanded_refs);
 
     let mut unmanaged = BTreeMap::new();
     for (ti, td) in ctx.meta.type_defs.iter().enumerate() {
@@ -185,6 +191,7 @@ pub fn collect_layouts(ctx: &mut Il2CppContext<'_>, referenced: &HashSet<String>
         }
     }
 
+    populate_unmanaged_alignments(&mut unmanaged, &enums);
     emit_closed_generic_unmanaged(&mut unmanaged, &enums, &closed_refs);
 
     TypeLayouts {
@@ -335,6 +342,7 @@ fn unmanaged_layout(
         instance_size: sizes.instance_size,
         native_size: sizes.native_size,
         payload_size: payload,
+        alignment: None,
         blittable: is_blittable(td),
         fields,
         status: UnmanagedStatus::Il2cppNativeValuetype,
@@ -542,6 +550,7 @@ fn closed_generic_layout(
         instance_size: 16 + payload,
         native_size: payload,
         payload_size: payload,
+        alignment: Some(inner_align.max(1)),
         blittable: true,
         fields: vec![
             UnmanagedField {
@@ -600,6 +609,7 @@ fn value_tuple_layout(
         instance_size: 16 + payload,
         native_size: payload,
         payload_size: payload,
+        alignment: Some(max_align),
         blittable: true,
         fields,
         status: UnmanagedStatus::Il2cppValuetupleUnmanaged,
@@ -607,7 +617,55 @@ fn value_tuple_layout(
     })
 }
 
-fn inner_memcpy_size_align(
+fn populate_unmanaged_alignments(
+    unmanaged: &mut BTreeMap<String, UnmanagedLayout>,
+    enums: &BTreeMap<String, EnumLayout>,
+) {
+    let keys: Vec<String> = unmanaged.keys().cloned().collect();
+    for _ in 0..8 {
+        let mut changed = false;
+        for key in &keys {
+            let computed = compute_layout_alignment(unmanaged, enums, key);
+            if let Some(layout) = unmanaged.get_mut(key) {
+                if layout.alignment != Some(computed) {
+                    layout.alignment = Some(computed);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn compute_layout_alignment(
+    unmanaged: &BTreeMap<String, UnmanagedLayout>,
+    enums: &BTreeMap<String, EnumLayout>,
+    name: &str,
+) -> i32 {
+    let Some(layout) = unmanaged.get(name) else {
+        return 1;
+    };
+    let mut align = 1i32;
+    for f in &layout.fields {
+        let fa = if let Some(w) = wire::primitive_width(&f.ty) {
+            w as i32
+        } else if let Some(sz) = wire::unity_packed_size(&f.ty) {
+            4.min(sz).max(1)
+        } else if let Some(e) = enums.get(&f.ty) {
+            (e.width as i32).max(1)
+        } else if let Some(nested) = unmanaged.get(&f.ty) {
+            nested.alignment.unwrap_or(1).max(1)
+        } else {
+            1
+        };
+        align = align.max(fa);
+    }
+    align
+}
+
+pub fn inner_memcpy_size_align(
     name: &str,
     enums: &BTreeMap<String, EnumLayout>,
     unmanaged: &BTreeMap<String, UnmanagedLayout>,
@@ -623,18 +681,20 @@ fn inner_memcpy_size_align(
         return Some((w, w.max(1)));
     }
     let layout = unmanaged.get(name)?;
-    let align = layout
-        .fields
-        .iter()
-        .filter_map(|f| {
-            wire::primitive_width(&f.ty)
-                .map(|w| w as i32)
-                .or_else(|| enums.get(&f.ty).map(|e| e.width as i32))
-        })
-        .max()
-        .unwrap_or(4)
-        .max(1);
-    Some((layout.payload_size, align))
+    let align = layout.alignment.unwrap_or_else(|| {
+        layout
+            .fields
+            .iter()
+            .filter_map(|f| {
+                wire::primitive_width(&f.ty)
+                    .map(|w| w as i32)
+                    .or_else(|| enums.get(&f.ty).map(|e| e.width as i32))
+            })
+            .max()
+            .unwrap_or(4)
+            .max(1)
+    });
+    Some((layout.payload_size, align.max(1)))
 }
 
 fn memcpy_payload_size(packed_end: i32, native_size: i32, instance_size: i32, boxed: bool) -> i32 {

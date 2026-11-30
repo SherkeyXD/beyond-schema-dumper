@@ -118,7 +118,7 @@ pub fn scan_region_methodspecs(
             continue;
         }
         let mut matched = None;
-        for prev in instrs[i.saturating_sub(12)..i].iter().rev() {
+        for prev in instrs[i.saturating_sub(16)..i].iter().rev() {
             if matches!(
                 prev.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
@@ -150,15 +150,12 @@ pub fn scan_region_methodspecs(
             "ReadUnmanaged" => {
                 out.read_unmanaged_types.insert(arg.clone());
             }
-            "ReadPackable" => {
+            "ReadPackable" | "ReadValue" => {
                 out.non_memcpy_collections.insert(arg.clone());
+                out.read_value_types.insert(arg.clone());
             }
             "ReadArray" => {
                 out.non_memcpy_collections.insert(format!("{arg}[]"));
-            }
-            "ReadValue" => {
-                out.non_memcpy_collections.insert(arg.clone());
-                out.read_value_types.insert(arg.clone());
             }
             _ => {}
         }

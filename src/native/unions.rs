@@ -35,25 +35,41 @@ pub struct UnionTable {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpTableMode {
+    /// Table entries are 32-bit RVAs relative to PE `image_base`.
+    ImageBaseRelative,
+    /// Table entries are signed 32-bit offsets relative to `table_va`.
+    TableBaseRelative,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JumpTableCandidate {
+    max_tag: i32,
+    table_rva: u32,
+    mode: JumpTableMode,
+}
+
 pub fn analyze_method_unions(
     ctx: &Il2CppContext<'_>,
     wrappers: &WrapperLookup,
     method: &MethodVa,
     regions: &[DecodedRegion<'_>],
+    allow_single_tag: bool,
 ) -> Option<UnionTable> {
     let mut best: Option<UnionTable> = None;
     for region in regions {
         if region.bytes.len() < 16 {
             continue;
         }
-        for (max_tag, table_rva) in find_jumptables(&region.instrs) {
-            if !jumptable_is_code(ctx.pe, table_rva, max_tag) {
+        for cand in find_jumptables(ctx.pe, &region.instrs) {
+            if !jumptable_is_code(ctx.pe, cand.table_rva, cand.max_tag, cand.mode) {
                 continue;
             }
-            let Some(union) = build_union(ctx, wrappers, max_tag, table_rva, method) else {
+            let Some(union) = build_union(ctx, wrappers, cand, method) else {
                 continue;
             };
-            if union_is_plausible(&union) {
+            if union_is_plausible(&union, false) {
                 best = Some(better_union(best, union));
             }
         }
@@ -63,14 +79,19 @@ pub fn analyze_method_unions(
             let Some(cold) = ctx.pe.slice_va(target, 128) else {
                 continue;
             };
-            let Some(table_rva) = find_ja_jumptable(cold, target) else {
+            let Some((table_rva, mode)) = find_ja_jumptable(ctx.pe, cold, target) else {
                 continue;
             };
             let table_max = imm - 1;
-            if table_max < 1 || !jumptable_is_code(ctx.pe, table_rva, table_max) {
+            if table_max < 1 || !jumptable_is_code(ctx.pe, table_rva, table_max, mode) {
                 continue;
             }
-            let Some(mut union) = build_union(ctx, wrappers, table_max, table_rva, method) else {
+            let cand = JumpTableCandidate {
+                max_tag: table_max,
+                table_rva,
+                mode,
+            };
+            let Some(mut union) = build_union(ctx, wrappers, cand, method) else {
                 continue;
             };
             if let Some((_, type_name, wrapper, td)) =
@@ -87,16 +108,18 @@ pub fn analyze_method_unions(
                 });
                 union.status = "native_split_jumptable".into();
             }
-            if union_is_plausible(&union) {
+            if union_is_plausible(&union, false) {
                 best = Some(better_union(best, union));
             }
         }
 
-        for cases in find_ifeq_tag_groups(Some(ctx.pe), &region.instrs) {
-            let Some(union) = build_union_from_cases(ctx, wrappers, &cases, method) else {
+        let min_cases = if allow_single_tag { 1 } else { 2 };
+        for cases in find_ifeq_tag_groups(Some(ctx.pe), &region.instrs, min_cases) {
+            let Some(union) = build_union_from_cases(ctx, wrappers, &cases, method, min_cases)
+            else {
                 continue;
             };
-            if union_is_plausible(&union) {
+            if union_is_plausible(&union, allow_single_tag) {
                 best = Some(better_union(best, union));
             }
         }
@@ -202,13 +225,27 @@ fn resolve_tag_target(
     Some((resolved_va, type_name, wrapper, td))
 }
 
+fn read_jumptable_target(
+    pe: &PeImage,
+    table_va: u64,
+    tag: i32,
+    mode: JumpTableMode,
+) -> Option<u64> {
+    let raw = pe.read_u32_va(table_va + (tag as u64) * 4)?;
+    match mode {
+        JumpTableMode::ImageBaseRelative => Some(pe.image_base.wrapping_add(raw as u64)),
+        JumpTableMode::TableBaseRelative => Some(table_va.wrapping_add((raw as i32) as i64 as u64)),
+    }
+}
+
 fn build_union(
     ctx: &Il2CppContext<'_>,
     wrappers: &WrapperLookup,
-    max_tag: i32,
-    table_rva: u32,
+    cand: JumpTableCandidate,
     method: &MethodVa,
 ) -> Option<UnionTable> {
+    let max_tag = cand.max_tag;
+    let table_rva = cand.table_rva;
     if !(1..=4096).contains(&max_tag) {
         return None;
     }
@@ -217,11 +254,10 @@ fn build_union(
     let mut evidence = Vec::new();
     let mut skipped = Vec::new();
     for tag in 0..=max_tag {
-        let Some(rel) = ctx.pe.read_u32_va(table_va + (tag as u64) * 4) else {
+        let Some(raw_va) = read_jumptable_target(ctx.pe, table_va, tag, cand.mode) else {
             skipped.push(tag);
             continue;
         };
-        let raw_va = ctx.pe.image_base + rel as u64;
         let Some((case_va, type_name, wrapper, td)) =
             resolve_tag_target(ctx, wrappers, raw_va, false)
         else {
@@ -255,7 +291,10 @@ fn build_union(
         tags,
         evidence,
         skipped,
-        status: "native_jumptable".into(),
+        status: match cand.mode {
+            JumpTableMode::ImageBaseRelative => "native_jumptable".into(),
+            JumpTableMode::TableBaseRelative => "native_table_rel_jumptable".into(),
+        },
     })
 }
 
@@ -270,10 +309,7 @@ fn union_owner(
         .typedef_index_of(td.declaring_type_index)
         .map(|i| i as usize)
         .unwrap_or(formatter_td);
-    let wrapper_name = ctx
-        .meta
-        .type_name(&ctx.meta.type_defs[wrapper_td])
-        .unwrap_or_else(|_| "?".into());
+    let wrapper_name = ctx.ts.typedef_full_name(wrapper_td as i32);
     let static_type = target_by_typedef
         .get(&wrapper_td)
         .cloned()
@@ -281,8 +317,15 @@ fn union_owner(
     (static_type, wrapper_name)
 }
 
-fn union_is_plausible(table: &UnionTable) -> bool {
+fn union_is_plausible(table: &UnionTable, allow_single_tag: bool) -> bool {
     let unique = table.tags.values().collect::<HashSet<_>>().len();
+    if unique == 1 && allow_single_tag && table.tags.len() == 1 {
+        return table.evidence.iter().all(|e| {
+            e.wrapper_type.is_some()
+                && e.type_name != table.static_type
+                && !e.type_name.starts_with("System.")
+        });
+    }
     unique >= 2 && unique * 5 >= table.tags.len() * 4
 }
 
@@ -308,12 +351,16 @@ fn build_union_from_cases(
     wrappers: &WrapperLookup,
     cases: &[(i32, u64)],
     method: &MethodVa,
+    min_cases: usize,
 ) -> Option<UnionTable> {
-    if cases.len() < 2 {
+    if cases.len() < min_cases {
         return None;
     }
     let max_tag = cases.iter().map(|(tag, _)| *tag).max()?;
-    if !(1..=4096).contains(&max_tag) {
+    if !(0..=4096).contains(&max_tag) {
+        return None;
+    }
+    if min_cases >= 2 && max_tag < 1 {
         return None;
     }
     let mut tags = BTreeMap::new();
@@ -336,7 +383,7 @@ fn build_union_from_cases(
             case_va: format!("{case_va:#x}"),
         });
     }
-    if tags.len() < 2 {
+    if tags.len() < min_cases {
         return None;
     }
     let (static_type, wrapper_type) = union_owner(
@@ -346,6 +393,11 @@ fn build_union_from_cases(
     );
     let recovered: HashSet<i32> = tags.keys().filter_map(|k| k.parse().ok()).collect();
     let skipped = (0..=max_tag).filter(|t| !recovered.contains(t)).collect();
+    let status = if tags.len() == 1 {
+        "native_single_tag".into()
+    } else {
+        "native_ifeq".into()
+    };
     Some(UnionTable {
         static_type,
         wrapper_type,
@@ -356,11 +408,11 @@ fn build_union_from_cases(
         tags,
         evidence,
         skipped,
-        status: "native_ifeq".into(),
+        status,
     })
 }
 
-fn jumptable_is_code(pe: &PeImage, table_rva: u32, max_tag: i32) -> bool {
+fn jumptable_is_code(pe: &PeImage, table_rva: u32, max_tag: i32, mode: JumpTableMode) -> bool {
     let n = (max_tag as u64).saturating_add(1);
     if n == 0 {
         return false;
@@ -368,17 +420,17 @@ fn jumptable_is_code(pe: &PeImage, table_rva: u32, max_tag: i32) -> bool {
     let table_va = pe.image_base + table_rva as u64;
     let mut exec = 0u64;
     for tag in 0..n {
-        let Some(rel) = pe.read_u32_va(table_va + tag * 4) else {
+        let Some(target) = read_jumptable_target(pe, table_va, tag as i32, mode) else {
             continue;
         };
-        if pe.is_executable_va(pe.image_base + rel as u64) {
+        if pe.is_executable_va(target) {
             exec += 1;
         }
     }
     exec * 2 >= n
 }
 
-pub fn find_jumptables(instrs: &[Instruction]) -> Vec<(i32, u32)> {
+fn find_jumptables(pe: &PeImage, instrs: &[Instruction]) -> Vec<JumpTableCandidate> {
     let mut out = Vec::new();
     for i in 0..instrs.len() {
         let Some(imm) = cmp_imm_value(&instrs[i]) else {
@@ -399,14 +451,13 @@ pub fn find_jumptables(instrs: &[Instruction]) -> Vec<(i32, u32)> {
         if max_tag < 1 {
             continue;
         }
-        let end = instrs.len().min(i + 14);
-        for k in (i + 2)..end {
-            if let Some(rva) = scaled_index_table_rva(&instrs[k]) {
-                if has_index_dispatch_instrs(&instrs[k + 1..end]) {
-                    out.push((max_tag, rva));
-                    break;
-                }
-            }
+        let end = instrs.len().min(i + 16);
+        if let Some((table_rva, mode)) = find_table_dispatch(pe, &instrs[i + 2..end]) {
+            out.push(JumpTableCandidate {
+                max_tag,
+                table_rva,
+                mode,
+            });
         }
     }
     out
@@ -435,17 +486,52 @@ pub fn find_cmp_jne_targets(instrs: &[Instruction]) -> Vec<(i32, u64, u64)> {
     out
 }
 
-pub fn find_ja_jumptable(bytes: &[u8], ip: u64) -> Option<u32> {
+fn find_ja_jumptable(pe: &PeImage, bytes: &[u8], ip: u64) -> Option<(u32, JumpTableMode)> {
     let instrs = decode_slice(ip, bytes);
     let first = instrs.first()?;
     if !matches!(first.mnemonic(), Mnemonic::Ja | Mnemonic::Jae) {
         return None;
     }
-    let end = instrs.len().min(12);
-    for k in 1..end {
-        if let Some(rva) = scaled_index_table_rva(&instrs[k]) {
-            if has_index_dispatch_instrs(&instrs[k + 1..end]) {
-                return Some(rva);
+    let end = instrs.len().min(16);
+    find_table_dispatch(pe, &instrs[1..end])
+}
+
+fn find_table_dispatch(pe: &PeImage, window: &[Instruction]) -> Option<(u32, JumpTableMode)> {
+    let mut lea_bases: Vec<(Register, u64)> = Vec::new();
+    for (k, instr) in window.iter().enumerate() {
+        if instr.mnemonic() == Mnemonic::Lea
+            && instr.op0_kind() == OpKind::Register
+            && instr.is_ip_rel_memory_operand()
+        {
+            lea_bases.push((instr.op0_register(), instr.ip_rel_memory_address()));
+        }
+        if let Some(rva) = scaled_index_table_rva(instr) {
+            if has_index_dispatch_instrs(&window[k + 1..]) {
+                return Some((rva, JumpTableMode::ImageBaseRelative));
+            }
+        }
+        if let Some(base_reg) = scaled_index_zero_disp_base(instr) {
+            if has_index_dispatch_instrs(&window[k + 1..]) {
+                if let Some(&(_, table_va)) =
+                    lea_bases.iter().rev().find(|&&(reg, _)| reg == base_reg)
+                {
+                    if let Some(rva) = table_va
+                        .checked_sub(pe.image_base)
+                        .and_then(|v| u32::try_from(v).ok())
+                    {
+                        if rva != 0 {
+                            let mode = if pe
+                                .read_u32_va(table_va)
+                                .is_some_and(|e| pe.is_executable_va(pe.image_base + e as u64))
+                            {
+                                JumpTableMode::ImageBaseRelative
+                            } else {
+                                JumpTableMode::TableBaseRelative
+                            };
+                            return Some((rva, mode));
+                        }
+                    }
+                }
             }
         }
     }
@@ -453,7 +539,7 @@ pub fn find_ja_jumptable(bytes: &[u8], ip: u64) -> Option<u32> {
 }
 
 fn scaled_index_table_rva(instr: &Instruction) -> Option<u32> {
-    if instr.mnemonic() != Mnemonic::Mov
+    if !matches!(instr.mnemonic(), Mnemonic::Mov | Mnemonic::Movsxd)
         || instr.op0_kind() != OpKind::Register
         || instr.op1_kind() != OpKind::Memory
         || instr.is_ip_rel_memory_operand()
@@ -465,6 +551,24 @@ fn scaled_index_table_rva(instr: &Instruction) -> Option<u32> {
     }
     let disp = instr.memory_displacement32();
     (disp != 0).then_some(disp)
+}
+
+fn scaled_index_zero_disp_base(instr: &Instruction) -> Option<Register> {
+    if !matches!(instr.mnemonic(), Mnemonic::Mov | Mnemonic::Movsxd)
+        || instr.op0_kind() != OpKind::Register
+        || instr.op1_kind() != OpKind::Memory
+        || instr.is_ip_rel_memory_operand()
+    {
+        return None;
+    }
+    if instr.memory_index_scale() != 4
+        || instr.memory_index() == Register::None
+        || instr.memory_base() == Register::None
+        || instr.memory_displacement32() != 0
+    {
+        return None;
+    }
+    Some(instr.memory_base())
 }
 
 fn has_index_dispatch_instrs(window: &[Instruction]) -> bool {
@@ -482,12 +586,17 @@ fn has_index_dispatch_instrs(window: &[Instruction]) -> bool {
     has_add && has_jmp
 }
 
-pub fn find_ifeq_tag_groups(pe: Option<&PeImage>, instrs: &[Instruction]) -> Vec<Vec<(i32, u64)>> {
+pub fn find_ifeq_tag_groups(
+    pe: Option<&PeImage>,
+    instrs: &[Instruction],
+    min_cases: usize,
+) -> Vec<Vec<(i32, u64)>> {
     let mut out = Vec::new();
     for (i, instr) in instrs.iter().enumerate() {
         if is_tag_movzx(instr) {
-            if let Some(cases) = parse_ifeq_dispatch(pe, instrs, i + 1, 0, 0) {
-                if cases.len() >= 2 {
+            let mut visited = HashSet::new();
+            if let Some(cases) = parse_ifeq_dispatch(pe, instrs, i + 1, 0, 0, &mut visited) {
+                if cases.len() >= min_cases {
                     out.push(cases);
                 }
             }
@@ -507,28 +616,39 @@ fn is_tag_movzx(instr: &Instruction) -> bool {
     }
 }
 
+fn is_benign_dispatch_gap(instr: &Instruction) -> bool {
+    matches!(
+        instr.mnemonic(),
+        Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsxd | Mnemonic::Lea | Mnemonic::Nop
+    ) || (instr.mnemonic() == Mnemonic::Xor
+        && instr.op_count() >= 2
+        && instr.op0_kind() == OpKind::Register
+        && instr.op1_kind() == OpKind::Register
+        && instr.op0_register() == instr.op1_register())
+}
+
 fn parse_ifeq_dispatch(
     pe: Option<&PeImage>,
     instrs: &[Instruction],
     mut idx: usize,
     mut acc: i32,
     depth: u32,
+    visited: &mut HashSet<(u64, i32)>,
 ) -> Option<Vec<(i32, u64)>> {
-    if depth > 4 {
+    if depth > 24 {
         return None;
+    }
+    if let Some(first) = instrs.get(idx) {
+        if !visited.insert((first.ip(), acc)) {
+            return None;
+        }
     }
     let mut cases = Vec::new();
     let mut guard = 0usize;
-    while idx < instrs.len() && guard < 16 {
+    let mut consecutive_gaps = 0usize;
+    while idx < instrs.len() && guard < 64 {
         guard += 1;
         let cur = &instrs[idx];
-        if cur.mnemonic() == Mnemonic::Mov
-            && cur.op0_kind() == OpKind::Register
-            && cur.op1_kind() == OpKind::Register
-        {
-            idx += 1;
-            continue;
-        }
         if cur.mnemonic() == Mnemonic::Test
             && cur.op_count() >= 2
             && cur.op0_kind() == OpKind::Register
@@ -538,36 +658,47 @@ fn parse_ifeq_dispatch(
             let Some((eq, target, next_ip)) = instrs.get(idx + 1).and_then(jcc_eq_target) else {
                 break;
             };
+            consecutive_gaps = 0;
             idx += 2;
             if eq {
                 cases.push((acc, target));
                 continue;
             }
             cases.push((acc, next_ip));
-            if let Some(more) = follow_ifeq_cold(pe, instrs, target, acc, depth) {
+            if let Some(more) = follow_ifeq_cold(pe, instrs, target, acc, depth, visited) {
                 cases.extend(more);
             }
             break;
         }
         if let Some(imm) = cmp_imm_value(cur) {
-            if !(0..=64).contains(&imm) {
+            if !(0..=128).contains(&imm) {
                 break;
             }
-            let Some((eq, target, next_ip)) = instrs.get(idx + 1).and_then(jcc_eq_target) else {
-                break;
-            };
-            idx += 2;
-            let tag = acc + imm;
-            if !(0..=64).contains(&tag) {
+            if let Some((eq, target, next_ip)) = instrs.get(idx + 1).and_then(jcc_eq_target) {
+                consecutive_gaps = 0;
+                idx += 2;
+                let tag = acc + imm;
+                if !(0..=128).contains(&tag) {
+                    break;
+                }
+                if eq {
+                    cases.push((tag, target));
+                    continue;
+                }
+                cases.push((tag, next_ip));
+                if let Some(more) = follow_ifeq_cold(pe, instrs, target, acc, depth, visited) {
+                    cases.extend(more);
+                }
                 break;
             }
-            if eq {
-                cases.push((tag, target));
+            // Binary-tree switch split (`cmp tag, K; ja/jae/jb/jbe/jg/jge/jl/jle subtree`).
+            if let Some(target) = instrs.get(idx + 1).and_then(jcc_order_target) {
+                consecutive_gaps = 0;
+                idx += 2;
+                if let Some(more) = follow_ifeq_cold(pe, instrs, target, acc, depth, visited) {
+                    cases.extend(more);
+                }
                 continue;
-            }
-            cases.push((tag, next_ip));
-            if let Some(more) = follow_ifeq_cold(pe, instrs, target, acc, depth) {
-                cases.extend(more);
             }
             break;
         }
@@ -578,19 +709,25 @@ fn parse_ifeq_dispatch(
             let Some((eq, target, next_ip)) = instrs.get(idx + 1).and_then(jcc_eq_target) else {
                 break;
             };
+            consecutive_gaps = 0;
             idx += 2;
             acc += imm;
-            if !(0..=64).contains(&acc) {
+            if !(0..=128).contains(&acc) {
                 break;
             }
             if eq {
                 cases.push((acc, target));
             } else {
                 cases.push((acc, next_ip));
-                if let Some(more) = follow_ifeq_cold(pe, instrs, target, acc, depth) {
+                if let Some(more) = follow_ifeq_cold(pe, instrs, target, acc, depth, visited) {
                     cases.extend(more);
                 }
             }
+            continue;
+        }
+        if is_benign_dispatch_gap(cur) && consecutive_gaps < 4 {
+            consecutive_gaps += 1;
+            idx += 1;
             continue;
         }
         break;
@@ -604,14 +741,15 @@ fn follow_ifeq_cold(
     target: u64,
     acc: i32,
     depth: u32,
+    visited: &mut HashSet<(u64, i32)>,
 ) -> Option<Vec<(i32, u64)>> {
     if let Some(pos) = instrs.iter().position(|ins| ins.ip() == target) {
-        return parse_ifeq_dispatch(pe, instrs, pos, acc, depth + 1);
+        return parse_ifeq_dispatch(pe, instrs, pos, acc, depth + 1, visited);
     }
     let pe = pe?;
-    let cold = pe.slice_va(target, 192)?;
+    let cold = pe.slice_va(target, 256)?;
     let cold_instrs = decode_slice(target, cold);
-    parse_ifeq_dispatch(Some(pe), &cold_instrs, 0, acc, depth + 1)
+    parse_ifeq_dispatch(Some(pe), &cold_instrs, 0, acc, depth + 1, visited)
 }
 
 fn jcc_eq_target(instr: &Instruction) -> Option<(bool, u64, u64)> {
@@ -622,6 +760,20 @@ fn jcc_eq_target(instr: &Instruction) -> Option<(bool, u64, u64)> {
     };
     let target = near_branch_target(instr)?;
     Some((eq, target, instr.next_ip()))
+}
+
+fn jcc_order_target(instr: &Instruction) -> Option<u64> {
+    match instr.condition_code() {
+        ConditionCode::a
+        | ConditionCode::ae
+        | ConditionCode::b
+        | ConditionCode::be
+        | ConditionCode::g
+        | ConditionCode::ge
+        | ConditionCode::l
+        | ConditionCode::le => near_branch_target(instr),
+        _ => None,
+    }
 }
 
 fn sub_imm_value(instr: &Instruction) -> Option<i32> {

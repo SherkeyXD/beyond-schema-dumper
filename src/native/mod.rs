@@ -19,6 +19,7 @@ pub struct WrapperLookup {
     pub wrapper_by_target_td: BTreeMap<usize, String>,
     pub target_name_by_td: BTreeMap<usize, String>,
     pub target_name_by_wrapper_td: BTreeMap<usize, String>,
+    pub union_base_wrapper_tds: BTreeSet<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -98,7 +99,16 @@ pub fn analyze(
         );
 
         if method.name == "Deserialize" {
-            if let Some(u) = unions::analyze_method_unions(ctx, wrappers, method, &regions) {
+            let td = &ctx.meta.type_defs[method.typedef_index];
+            let owner_td = ctx
+                .ts
+                .typedef_index_of(td.declaring_type_index)
+                .map(|i| i as usize)
+                .unwrap_or(method.typedef_index);
+            let allow_single_tag = wrappers.union_base_wrapper_tds.contains(&owner_td);
+            if let Some(u) =
+                unions::analyze_method_unions(ctx, wrappers, method, &regions, allow_single_tag)
+            {
                 raw_unions.push(u);
             }
         }

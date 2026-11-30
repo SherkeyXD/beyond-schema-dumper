@@ -48,6 +48,20 @@ pub fn extract_wrappers(ctx: &mut Il2CppContext<'_>) -> ExtractedSchemas {
 
     apply_inherited_wire(&mut wrappers, &ctx.ts, &ctx.instance_sizes);
 
+    let parents: HashSet<String> = wrappers
+        .iter()
+        .filter_map(|w| w.parent_type.clone())
+        .collect();
+    for w in &wrappers {
+        if !w.has_deserialize
+            && w.target_type
+                .as_deref()
+                .is_some_and(|t| parents.contains(t))
+        {
+            lookup.union_base_wrapper_tds.insert(w.typedef_index);
+        }
+    }
+
     ExtractedSchemas { wrappers, lookup }
 }
 
@@ -133,6 +147,7 @@ fn build_wrapper_schema(
         wire_includes_base: false,
         native_member_count: None,
         is_union_base: false,
+        union_key: None,
         memorypack_wire: None,
     }
 }
