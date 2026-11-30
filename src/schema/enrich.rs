@@ -89,6 +89,13 @@ fn apply_collection_encodings(
     let strides_idx = LeafFactIndex::new(&native.array_strides);
     let unm_elems_idx = LeafFactIndex::new(&native.unmanaged_array_elems);
     let non_memcpy_idx = LeafFactIndex::new(&native.non_memcpy_collections);
+    let fmt_elems_idx = LeafFactIndex::new(&native.formatter_collection_elems);
+    let nested_fmt_idx = LeafFactIndex::new(&native.nested_formatters);
+    let wrapper_targets: HashSet<String> = wrappers
+        .iter()
+        .filter(|w| w.has_deserialize)
+        .filter_map(|w| w.target_type.clone())
+        .collect();
 
     let mut memcpy_sites: BTreeMap<String, usize> = BTreeMap::new();
     let mut array_sites: BTreeMap<String, usize> = BTreeMap::new();
@@ -96,6 +103,8 @@ fn apply_collection_encodings(
         let strides = strides_idx.collect_for(w);
         let unm_elems = unm_elems_idx.collect_for(w);
         let non_memcpy = non_memcpy_idx.collect_for(w);
+        let fmt_elems = fmt_elems_idx.collect_for(w);
+        let nested_fmts = nested_fmt_idx.collect_for(w);
         for member in &mut w.wire_order {
             let Some(elem) = wire::collection_elem(&member.ty) else {
                 continue;
@@ -105,7 +114,14 @@ fn apply_collection_encodings(
             };
             *array_sites.entry(elem.clone()).or_insert(0) += 1;
             let ty_trimmed = member.ty.trim();
-            if non_memcpy.contains(ty_trimmed) {
+            let has_formatter_evidence = non_memcpy.contains(ty_trimmed)
+                || non_memcpy.contains(&elem)
+                || fmt_elems.contains(&elem)
+                || nested_fmts.contains(&elem);
+            if has_formatter_evidence {
+                if wrapper_targets.contains(&elem) {
+                    member.collection_encoding = Some(CollectionEncoding::Formatter);
+                }
                 continue;
             }
             let is_raw_array = ty_trimmed.ends_with("[]");

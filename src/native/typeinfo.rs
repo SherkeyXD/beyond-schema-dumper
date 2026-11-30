@@ -33,6 +33,7 @@ pub fn find_typeinfo_index(pe: &PeImage, start: u64) -> Option<i32> {
 
 #[derive(Debug, Clone)]
 pub struct DecodedMethodSpec {
+    pub declaring_type: String,
     pub method_name: String,
     pub class_args: Vec<String>,
     pub method_args: Vec<String>,
@@ -70,7 +71,11 @@ fn decode_generic_inst_names(
 }
 
 /// Decode an IL2CPP MethodSpec metadata slot (`usage == 6`).
-pub fn decode_methodspec(ctx: &mut Il2CppContext<'_>, slot: u64) -> Option<DecodedMethodSpec> {
+pub fn decode_methodspec(
+    ctx: &mut Il2CppContext<'_>,
+    slot: u64,
+    method_owner_td: &[usize],
+) -> Option<DecodedMethodSpec> {
     let enc = ctx.pe.read_u64_va(slot)?;
     if enc & 1 == 0 {
         return None;
@@ -86,30 +91,56 @@ pub fn decode_methodspec(ctx: &mut Il2CppContext<'_>, slot: u64) -> Option<Decod
     let m_idx = ctx.pe.read_u32_va(ms_va + 8)? as i32;
     let md = ctx.meta.methods.get(md_idx)?;
     let method_name = ctx.meta.string(md.name_index).unwrap_or_default();
+    let declaring_type = method_owner_td
+        .get(md_idx)
+        .copied()
+        .filter(|&td| td < ctx.meta.type_defs.len())
+        .map(|td| ctx.ts.typedef_full_name(td as i32))
+        .unwrap_or_default();
     let insts_va = ctx.reg.generic_insts;
     let insts_count = ctx.reg.generic_insts_count;
     Some(DecodedMethodSpec {
+        declaring_type,
         method_name,
         class_args: decode_generic_inst_names(&mut ctx.ts, insts_va, insts_count, c_idx),
         method_args: decode_generic_inst_names(&mut ctx.ts, insts_va, insts_count, m_idx),
     })
 }
 
-/// Call-site MethodSpec usage recovered from a function region:
-/// MemoryPack reader/formatter generic instantiations passed in non-`rcx` registers before `call`.
+/// Call-site MethodSpec & TypeInfo usage recovered from a function region:
+/// MemoryPack reader/formatter generic instantiations passed in non-`rcx` registers before `call`,
+/// plus `*ForMemoryPack` TypeInfo references loaded via RIP-relative `mov`.
 #[derive(Debug, Default)]
 pub struct RegionMethodSpecs {
     pub unmanaged_array_elems: BTreeSet<String>,
     pub non_memcpy_collections: BTreeSet<String>,
+    pub formatter_collection_elems: BTreeSet<String>,
     pub read_unmanaged_types: BTreeSet<String>,
     pub read_value_types: BTreeSet<String>,
+    pub referenced_typeinfo_tds: BTreeSet<usize>,
 }
 
 pub fn scan_region_methodspecs(
     ctx: &mut Il2CppContext<'_>,
     instrs: &[Instruction],
+    method_owner_td: &[usize],
 ) -> RegionMethodSpecs {
     let mut out = RegionMethodSpecs::default();
+    for ins in instrs {
+        if ins.mnemonic() == Mnemonic::Mov
+            && ins.op0_kind() == OpKind::Register
+            && ins.is_ip_rel_memory_operand()
+        {
+            if let Some(enc) = ctx.pe.read_u64_va(ins.ip_rel_memory_address()) {
+                if enc & 1 != 0 && ((enc >> 29) & 7) == 1 {
+                    let type_index = ((enc >> 1) & 0x0FFF_FFFF) as i32;
+                    if let Some(td) = ctx.ts.typedef_index_of(type_index) {
+                        out.referenced_typeinfo_tds.insert(td as usize);
+                    }
+                }
+            }
+        }
+    }
     if ctx.reg.method_specs == 0 || ctx.reg.method_specs_count == 0 {
         return out;
     }
@@ -130,7 +161,9 @@ pub fn scan_region_methodspecs(
                 && !matches!(prev.op0_register(), Register::RCX | Register::ECX)
                 && prev.is_ip_rel_memory_operand()
             {
-                if let Some(ms) = decode_methodspec(ctx, prev.ip_rel_memory_address()) {
+                if let Some(ms) =
+                    decode_methodspec(ctx, prev.ip_rel_memory_address(), method_owner_td)
+                {
                     matched = Some(ms);
                     break;
                 }
@@ -139,25 +172,45 @@ pub fn scan_region_methodspecs(
         let Some(ms) = matched else {
             continue;
         };
-        if ms.method_args.len() != 1 {
-            continue;
-        }
-        let arg = &ms.method_args[0];
-        match ms.method_name.as_str() {
-            "ReadUnmanagedArray" => {
-                out.unmanaged_array_elems.insert(arg.clone());
+        if ms.method_args.len() == 1 {
+            let arg = &ms.method_args[0];
+            match ms.method_name.as_str() {
+                "ReadUnmanagedArray" => {
+                    out.unmanaged_array_elems.insert(arg.clone());
+                }
+                "ReadUnmanaged" => {
+                    out.read_unmanaged_types.insert(arg.clone());
+                }
+                "ReadPackable" | "ReadValue" | "GetFormatter" => {
+                    out.non_memcpy_collections.insert(arg.clone());
+                    out.read_value_types.insert(arg.clone());
+                }
+                "ReadArray" => {
+                    out.non_memcpy_collections.insert(format!("{arg}[]"));
+                    out.formatter_collection_elems.insert(arg.clone());
+                }
+                "ReadList" | "ReadCollection" => {
+                    out.non_memcpy_collections.insert(arg.clone());
+                    out.formatter_collection_elems.insert(arg.clone());
+                }
+                _ => {}
             }
-            "ReadUnmanaged" => {
-                out.read_unmanaged_types.insert(arg.clone());
-            }
-            "ReadPackable" | "ReadValue" => {
-                out.non_memcpy_collections.insert(arg.clone());
+        } else if ms.class_args.len() == 1 && ms.method_name == "Deserialize" {
+            let arg = &ms.class_args[0];
+            let decl = ms.declaring_type.as_str();
+            if decl.contains("ListFormatter")
+                || decl.contains("CollectionFormatter")
+                || decl.contains("HashSetFormatter")
+            {
+                out.non_memcpy_collections
+                    .insert(format!("System.Collections.Generic.List`1<{arg}>"));
+                out.formatter_collection_elems.insert(arg.clone());
+            } else if decl.contains("ArrayFormatter") {
+                out.non_memcpy_collections.insert(format!("{arg}[]"));
+                out.formatter_collection_elems.insert(arg.clone());
+            } else if decl.contains("Formatter") {
                 out.read_value_types.insert(arg.clone());
             }
-            "ReadArray" => {
-                out.non_memcpy_collections.insert(format!("{arg}[]"));
-            }
-            _ => {}
         }
     }
     out

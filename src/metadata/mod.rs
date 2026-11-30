@@ -252,4 +252,80 @@ impl Metadata {
         let end = start + td.interfaces_count as usize;
         self.interfaces.get(start..end).unwrap_or(&[]).to_vec()
     }
+
+    /// Load IL2CPP `stringLiteral` + `stringLiteralData` table, auto-detecting
+    /// `(length, dataIndex)` vs `(dataIndex, length)` field order across metadata versions.
+    pub fn load_string_literals(&self) -> Vec<String> {
+        let lit_sec = self.header.string_literal;
+        let data_sec = self.header.string_literal_data;
+        if lit_sec.size <= 0
+            || lit_sec.offset < 0
+            || data_sec.size <= 0
+            || data_sec.offset < 0
+            || lit_sec.end() as usize > self.data.len()
+            || data_sec.end() as usize > self.data.len()
+        {
+            return Vec::new();
+        }
+        let count = (lit_sec.size as usize) / 8;
+        if count == 0 {
+            return Vec::new();
+        }
+        let lit_base = lit_sec.offset as usize;
+        let data_base = data_sec.offset as usize;
+        let data_slice = &self.data[data_base..data_base + data_sec.size as usize];
+
+        let read_pair = |i: usize| -> (u32, u32) {
+            let off = lit_base + i * 8;
+            let a = u32::from_le_bytes(self.data[off..off + 4].try_into().unwrap());
+            let b = u32::from_le_bytes(self.data[off + 4..off + 8].try_into().unwrap());
+            (a, b)
+        };
+
+        let sample_n = count.min(64);
+        let score = |length_first: bool| -> usize {
+            let mut valid = 0usize;
+            let mut prev_end: Option<usize> = None;
+            for i in 0..sample_n {
+                let (a, b) = read_pair(i);
+                let (len, off) = if length_first {
+                    (a as usize, b as usize)
+                } else {
+                    (b as usize, a as usize)
+                };
+                if len <= 65536
+                    && off.checked_add(len).is_some_and(|e| e <= data_slice.len())
+                    && std::str::from_utf8(&data_slice[off..off + len]).is_ok()
+                {
+                    valid += 1;
+                    if prev_end == Some(off) {
+                        valid += 2;
+                    }
+                    prev_end = Some(off + len);
+                    continue;
+                }
+                prev_end = None;
+            }
+            valid
+        };
+
+        let length_first = score(true) >= score(false);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let (a, b) = read_pair(i);
+            let (len, off) = if length_first {
+                (a as usize, b as usize)
+            } else {
+                (b as usize, a as usize)
+            };
+            if let Some(end) = off.checked_add(len) {
+                if end <= data_slice.len() {
+                    out.push(String::from_utf8_lossy(&data_slice[off..end]).into_owned());
+                    continue;
+                }
+            }
+            out.push(String::new());
+        }
+        out
+    }
 }

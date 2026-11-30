@@ -18,6 +18,7 @@ pub struct BuiltSchema {
     pub doc: SchemaDocument,
     pub layouts: TypeLayouts,
     pub unions: Vec<UnionTable>,
+    pub root_rules: native::RootRules,
     pub code: Option<codegen::CodeMap>,
     pub reader_offsets: native::ReaderOffsetsSummary,
 }
@@ -60,6 +61,14 @@ pub fn build_schema_with_code(
     wrappers.sort_by(|a, b| a.wrapper_type.cmp(&b.wrapper_type));
     markers.sort_by(|a, b| a.type_name.cmp(&b.type_name));
 
+    let root_rules = if pe.has_executable_sections() {
+        let pdata = native::disasm::PdataIndex::load(ctx.pe);
+        let method_owner_td = native::build_method_owner_table(&ctx);
+        native::roots::extract_root_rules(&mut ctx, &pdata, &wrappers, &markers, &method_owner_td)
+    } else {
+        native::RootRules::default()
+    };
+
     let counts = Counts {
         wrappers: wrappers.len(),
         serialize_markers: markers.len(),
@@ -85,6 +94,7 @@ pub fn build_schema_with_code(
         },
         layouts,
         unions: native.unions,
+        root_rules,
         code,
         reader_offsets: native.reader_offsets,
     })
