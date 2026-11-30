@@ -29,6 +29,9 @@ pub struct ExportDiagnostics {
     pub skipped_union_tags: usize,
     pub union_base_count: usize,
     pub union_bases_without_table: usize,
+    pub root_exact_paths: usize,
+    pub root_dir_prefixes: usize,
+    pub root_basenames: usize,
     pub missing_types: usize,
     pub warnings: Vec<String>,
     pub critical_errors: Vec<String>,
@@ -94,6 +97,7 @@ pub fn export_bundle(
     let mut schemas = built.doc;
     let layouts = built.layouts;
     let unions = built.unions;
+    let root_rules = built.root_rules;
     let code = built.code;
     let reader_offsets = built.reader_offsets;
     let protocol = protocol::build_protocol_from_code(pe, code.as_ref());
@@ -108,13 +112,14 @@ pub fn export_bundle(
         &type_index,
         &layouts,
         &union_map,
+        &root_rules,
         &protocol.string_pool,
     );
     let diagnostics = build_export_diagnostics(
         pe,
         &schemas,
         &unions,
-        &union_map,
+        &runtime_bundle,
         code.as_ref(),
         reader_offsets,
         &missing,
@@ -139,11 +144,13 @@ fn build_export_diagnostics(
     pe: &PeImage,
     schemas: &SchemaDocument,
     unions: &[UnionTable],
-    union_map: &BTreeMap<String, BTreeMap<String, String>>,
+    runtime_bundle: &RuntimeBundle,
     code: Option<&codegen::CodeMap>,
     reader_offsets: native::ReaderOffsetsSummary,
     missing: &MissingDocument,
 ) -> ExportDiagnostics {
+    let union_map = &runtime_bundle.unions;
+    let root_rules = &runtime_bundle.root_rules;
     let has_executable_sections = pe.has_executable_sections();
     let (codegen_modules_loaded, codegen_modules_missing, codegen_source) = match code {
         Some(c) => (c.modules.len(), c.missing_modules.len(), c.source),
@@ -211,6 +218,9 @@ fn build_export_diagnostics(
         skipped_union_tags,
         union_base_count: union_bases.len(),
         union_bases_without_table,
+        root_exact_paths: root_rules.exact_paths.len(),
+        root_dir_prefixes: root_rules.dir_prefixes.len(),
+        root_basenames: root_rules.basenames.len(),
         missing_types,
         warnings,
         critical_errors,

@@ -1,4 +1,5 @@
 use crate::layout::{inner_memcpy_size_align, TypeLayouts, UnmanagedField, UnmanagedStatus};
+use crate::native::RootRules;
 use crate::protocol::StringPoolProtocol;
 use crate::schema::{MemberProp, SchemaDocument, WrapperSchema};
 use crate::type_index::TypeIndexDocument;
@@ -20,6 +21,8 @@ pub struct RuntimeBundle {
     pub enums: BTreeMap<String, u8>,
     pub unions: BTreeMap<String, BTreeMap<String, String>>,
     pub by_basename: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "RootRules::is_empty")]
+    pub root_rules: RootRules,
     pub kinds: BTreeMap<String, String>,
 }
 
@@ -104,6 +107,7 @@ pub fn build_runtime_bundle(
     type_index: &TypeIndexDocument,
     layouts: &TypeLayouts,
     union_map: &BTreeMap<String, BTreeMap<String, String>>,
+    root_rules: &RootRules,
     string_pool: &StringPoolProtocol,
 ) -> RuntimeBundle {
     let marker_set: HashSet<&str> = schemas
@@ -128,11 +132,63 @@ pub fn build_runtime_bundle(
         }
     }
 
-    let types = schemas
+    let mut types: Vec<BundleType> = schemas
         .wrappers
         .iter()
         .filter_map(|w| build_bundle_type(w, &marker_set, &wrapper_targets, layouts))
         .collect();
+
+    // Emit UnityEngine.AnimationCurve as a first-class schema object whenever it is
+    // referenced and UnityEngine.Keyframe was extracted into unmanaged layouts.
+    let refs_anim_curve = schemas.wrappers.iter().any(|w| {
+        w.wire_order
+            .iter()
+            .any(|m| m.ty.contains("UnityEngine.AnimationCurve"))
+    });
+    if refs_anim_curve
+        && !wrapper_targets.contains("UnityEngine.AnimationCurve")
+        && layouts.unmanaged.contains_key("UnityEngine.Keyframe")
+    {
+        let wrap_ty = if layouts.enums.contains_key("UnityEngine.WrapMode") {
+            "UnityEngine.WrapMode"
+        } else {
+            "int"
+        };
+        types.push(BundleType {
+            wrapper_type: "UnityEngine.AnimationCurve".into(),
+            target_type: "UnityEngine.AnimationCurve".into(),
+            parent_type: None,
+            has_deserialize: true,
+            serialize_marker: false,
+            is_union_base: false,
+            union_key: None,
+            native_member_count: Some(3),
+            wire: vec![
+                BundleMember {
+                    name: "preWrapMode".into(),
+                    ty: wrap_ty.into(),
+                    collection_encoding: None,
+                    pair_mid_pad: None,
+                    pair_end_pad: None,
+                },
+                BundleMember {
+                    name: "postWrapMode".into(),
+                    ty: wrap_ty.into(),
+                    collection_encoding: None,
+                    pair_mid_pad: None,
+                    pair_end_pad: None,
+                },
+                BundleMember {
+                    name: "keys".into(),
+                    ty: "UnityEngine.Keyframe[]".into(),
+                    collection_encoding: Some(CollectionEncoding::Memcpy),
+                    pair_mid_pad: None,
+                    pair_end_pad: None,
+                },
+            ],
+            memorypack_wire: None,
+        });
+    }
 
     let unmanaged = layouts
         .unmanaged
@@ -191,6 +247,7 @@ pub fn build_runtime_bundle(
         enums,
         unions: union_map.clone(),
         by_basename: type_index.by_basename.clone(),
+        root_rules: root_rules.clone(),
         kinds,
     }
 }
