@@ -1,3 +1,4 @@
+use crate::context::Il2CppContext;
 use crate::metadata::{ImageDefinition, Metadata};
 use crate::pe::PeImage;
 use anyhow::{bail, Result};
@@ -12,18 +13,31 @@ pub struct MethodVa {
     pub va: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct GenericMethodVa {
+    pub va: u64,
+    pub declaring_typedef_index: usize,
+    pub declaring_type: String,
+    pub method_name: String,
+    pub class_args: Vec<String>,
+    pub method_args: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct CodeMap {
     pub methods: Vec<MethodVa>,
+    pub generic_methods: Vec<GenericMethodVa>,
     pub va_by_method_index: HashMap<usize, u64>,
     pub modules: Vec<String>,
     pub missing_modules: Vec<String>,
     pub source: &'static str,
+    pub code_reg_modules_off: Option<usize>,
 }
 
 pub fn load_code_map(pe: &PeImage, meta: &Metadata) -> Result<CodeMap> {
     let mut out = CodeMap::default();
-    let by_code_reg = find_code_registration_modules(pe, meta);
+    let (by_code_reg, code_reg_off) = find_code_registration_modules(pe, meta);
+    out.code_reg_modules_off = code_reg_off;
     out.source = if by_code_reg.is_empty() {
         "module-scan"
     } else {
@@ -120,8 +134,11 @@ fn read_module_methods(
 }
 
 /// Locate `Il2CppCodeRegistration.codeGenModules` (`(u64 count == images.len(), u64 ptr_array)`),
-/// where each entry points to an `Il2CppCodeGenModule` whose `+0` points to a metadata image name.
-fn find_code_registration_modules(pe: &PeImage, meta: &Metadata) -> HashMap<String, u64> {
+/// returning `(module_map, raw_file_offset_of_codeGenModulesCount)`.
+fn find_code_registration_modules(
+    pe: &PeImage,
+    meta: &Metadata,
+) -> (HashMap<String, u64>, Option<usize>) {
     let expected: HashMap<String, ()> = meta
         .images
         .iter()
@@ -130,7 +147,7 @@ fn find_code_registration_modules(pe: &PeImage, meta: &Metadata) -> HashMap<Stri
         .map(|n| (n, ()))
         .collect();
     if expected.is_empty() {
-        return HashMap::new();
+        return (HashMap::new(), None);
     }
     let count_bytes = (meta.images.len() as u64).to_le_bytes();
     for sec_name in [".rdata", ".data", "il2cpp"] {
@@ -149,13 +166,220 @@ fn find_code_registration_modules(pe: &PeImage, meta: &Metadata) -> HashMap<Stri
                 if let Some(map) =
                     try_read_codegen_modules(pe, ptrs_va, meta.images.len(), &expected)
                 {
-                    return map;
+                    return (map, Some(off));
                 }
             }
             off += 8;
         }
     }
-    HashMap::new()
+    (HashMap::new(), None)
+}
+
+impl CodeMap {
+    /// Resolve closed generic instantiations (`Il2CppCodeRegistration.genericMethodPointers`
+    /// paired with `Il2CppMetadataRegistration.genericMethodTable`).
+    pub fn populate_generic_methods(
+        &mut self,
+        ctx: &mut Il2CppContext<'_>,
+        method_owner_td: &[usize],
+    ) {
+        let Some(code_reg_end_off) = self.code_reg_modules_off else {
+            return;
+        };
+        let table_count = ctx.reg.generic_method_table_count as usize;
+        if table_count == 0
+            || ctx.reg.generic_method_table == 0
+            || ctx.reg.method_specs_count == 0
+            || ctx.reg.method_specs == 0
+        {
+            return;
+        }
+        let Some(table_off) = ctx.pe.va_to_offset(ctx.reg.generic_method_table) else {
+            return;
+        };
+        let ms_limit = ctx.reg.method_specs_count as i32;
+        let stride = detect_generic_table_stride(&ctx.pe.data, table_off, table_count, ms_limit);
+        let Some(stride) = stride else {
+            return;
+        };
+        let avail = (ctx.pe.data.len() - table_off) / stride;
+        let n_entries = table_count.min(avail);
+        if n_entries == 0 {
+            return;
+        }
+
+        let mut pairs: Vec<(i32, usize)> = Vec::with_capacity(n_entries);
+        let mut max_ptr_idx = 0usize;
+        for i in 0..n_entries {
+            let row = table_off + i * stride;
+            let ms_idx = i32::from_le_bytes(ctx.pe.data[row..row + 4].try_into().unwrap());
+            let ptr_idx = i32::from_le_bytes(ctx.pe.data[row + 4..row + 8].try_into().unwrap());
+            if ms_idx >= 0 && ms_idx < ms_limit && ptr_idx >= 0 && (ptr_idx as usize) < 5_000_000 {
+                let p = ptr_idx as usize;
+                max_ptr_idx = max_ptr_idx.max(p);
+                pairs.push((ms_idx, p));
+            }
+        }
+        if pairs.is_empty() {
+            return;
+        }
+
+        let Some(ptrs) = locate_generic_method_pointers(ctx.pe, code_reg_end_off, max_ptr_idx)
+        else {
+            return;
+        };
+
+        let mut inst_cache: HashMap<i32, Vec<String>> = HashMap::new();
+        let mut out = Vec::with_capacity(pairs.len());
+        for (ms_idx, ptr_idx) in pairs {
+            let Some(&va) = ptrs.get(ptr_idx) else {
+                continue;
+            };
+            if va == 0 || !ctx.pe.is_executable_va(va) {
+                continue;
+            }
+            let ms_va = ctx.reg.method_specs + ms_idx as u64 * 12;
+            let Some(md_idx) = ctx.pe.read_u32_va(ms_va).map(|v| v as usize) else {
+                continue;
+            };
+            let Some(&declaring_typedef_index) = method_owner_td.get(md_idx) else {
+                continue;
+            };
+            if declaring_typedef_index >= ctx.meta.type_defs.len() {
+                continue;
+            }
+            let Some(md) = ctx.meta.methods.get(md_idx) else {
+                continue;
+            };
+            let method_name = ctx.meta.string(md.name_index).unwrap_or_default();
+            let c_idx = ctx.pe.read_i32_va(ms_va + 4).unwrap_or(-1);
+            let m_idx = ctx.pe.read_i32_va(ms_va + 8).unwrap_or(-1);
+            let class_args = cached_generic_inst_names(ctx, &mut inst_cache, c_idx);
+            let method_args = cached_generic_inst_names(ctx, &mut inst_cache, m_idx);
+            out.push(GenericMethodVa {
+                va,
+                declaring_typedef_index,
+                declaring_type: ctx.ts.typedef_full_name(declaring_typedef_index as i32),
+                method_name,
+                class_args,
+                method_args,
+            });
+        }
+        self.generic_methods = out;
+    }
+}
+
+fn cached_generic_inst_names(
+    ctx: &mut Il2CppContext<'_>,
+    cache: &mut HashMap<i32, Vec<String>>,
+    idx: i32,
+) -> Vec<String> {
+    if idx < 0 {
+        return Vec::new();
+    }
+    if let Some(hit) = cache.get(&idx) {
+        return hit.clone();
+    }
+    let names = if (idx as u64) < ctx.reg.generic_insts_count {
+        let inst_va = ctx
+            .pe
+            .read_u64_va(ctx.reg.generic_insts + idx as u64 * 8)
+            .unwrap_or(0);
+        if inst_va != 0 {
+            if let Ok((arg_vas, _)) = ctx.ts.read_generic_inst_args(inst_va, 16) {
+                arg_vas
+                    .into_iter()
+                    .filter_map(|opt_va| {
+                        let tva = opt_va?;
+                        let t = ctx.ts.read_type_at_va(tva).ok()?;
+                        Some(ctx.ts.name_of_type(t, 0).unwrap_or_else(|_| "?".into()))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    cache.insert(idx, names.clone());
+    names
+}
+
+fn detect_generic_table_stride(
+    data: &[u8],
+    table_off: usize,
+    table_count: usize,
+    ms_limit: i32,
+) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for stride in [16usize, 12usize] {
+        let sample = table_count.min(128);
+        if table_off + sample * stride > data.len() {
+            continue;
+        }
+        let mut valid = 0usize;
+        for i in 0..sample {
+            let row = table_off + i * stride;
+            let ms_idx = i32::from_le_bytes(data[row..row + 4].try_into().unwrap());
+            let ptr_idx = i32::from_le_bytes(data[row + 4..row + 8].try_into().unwrap());
+            if ms_idx >= 0 && ms_idx < ms_limit && (-1..5_000_000).contains(&ptr_idx) {
+                valid += 1;
+            }
+        }
+        if valid * 4 >= sample * 3 && best.is_none_or(|(_, bv)| valid > bv) {
+            best = Some((stride, valid));
+        }
+    }
+    best.map(|(stride, _)| stride)
+}
+
+fn locate_generic_method_pointers(
+    pe: &PeImage,
+    code_reg_end_off: usize,
+    max_ptr_idx: usize,
+) -> Option<Vec<u64>> {
+    let start = code_reg_end_off.saturating_sub(0x100);
+    let mut off = start;
+    let mut best: Option<(usize, u64, u64)> = None;
+    while off + 16 <= code_reg_end_off {
+        let count = u64::from_le_bytes(pe.data[off..off + 8].try_into().unwrap());
+        let ptrs_va = u64::from_le_bytes(pe.data[off + 8..off + 16].try_into().unwrap());
+        if count > max_ptr_idx as u64 && count < 5_000_000 && pe.va_mapped(ptrs_va) {
+            if let Some(ptrs_off) = pe.va_to_offset(ptrs_va) {
+                if ptrs_off + (count as usize) * 8 <= pe.data.len() {
+                    let sample_n = (count as usize).min(64);
+                    let step = (count as usize / sample_n).max(1);
+                    let mut all_valid = true;
+                    let mut exec_hits = 0usize;
+                    for s in 0..sample_n {
+                        let Some(va) = pe.read_u64_va(ptrs_va + (s * step) as u64 * 8) else {
+                            all_valid = false;
+                            break;
+                        };
+                        if va != 0 {
+                            if !pe.is_executable_va(va) {
+                                all_valid = false;
+                                break;
+                            }
+                            exec_hits += 1;
+                        }
+                    }
+                    if all_valid
+                        && exec_hits * 2 >= sample_n
+                        && best.is_none_or(|(bh, _, _)| exec_hits > bh)
+                    {
+                        best = Some((exec_hits, count, ptrs_va));
+                    }
+                }
+            }
+        }
+        off += 8;
+    }
+    let (_, count, ptrs_va) = best?;
+    pe.read_u64_array_va(ptrs_va, count as usize)
 }
 
 fn try_read_codegen_modules(

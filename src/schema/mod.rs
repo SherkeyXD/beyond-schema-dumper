@@ -18,6 +18,7 @@ pub struct BuiltSchema {
     pub doc: SchemaDocument,
     pub layouts: TypeLayouts,
     pub unions: Vec<UnionTable>,
+    pub root_rules: native::RootRules,
     pub code: Option<codegen::CodeMap>,
     pub reader_offsets: native::ReaderOffsetsSummary,
 }
@@ -45,11 +46,15 @@ pub fn build_schema_with_code(
     }
     let mut layouts = layout::collect_layouts(&mut ctx, &referenced);
 
-    let code = if pe.has_executable_sections() {
+    let mut code = if pe.has_executable_sections() {
         Some(codegen::load_code_map(pe, meta).context("load IL2CPP CodeMap from GameAssembly")?)
     } else {
         None
     };
+    let method_owner_td = native::build_method_owner_table(&ctx);
+    if let Some(c) = code.as_mut() {
+        c.populate_generic_methods(&mut ctx, &method_owner_td);
+    }
     let native = match code.as_ref() {
         Some(c) => native::analyze(&mut ctx, c, &lookup),
         None => native::NativeFacts::default(),
@@ -59,6 +64,20 @@ pub fn build_schema_with_code(
     let mut markers = extract::extract_markers(&mut ctx, &lookup);
     wrappers.sort_by(|a, b| a.wrapper_type.cmp(&b.wrapper_type));
     markers.sort_by(|a, b| a.type_name.cmp(&b.type_name));
+
+    let root_rules = if pe.has_executable_sections() {
+        let pdata = native::disasm::PdataIndex::load(ctx.pe);
+        native::roots::extract_root_rules(
+            &mut ctx,
+            &pdata,
+            code.as_ref(),
+            &wrappers,
+            &markers,
+            &method_owner_td,
+        )
+    } else {
+        native::RootRules::default()
+    };
 
     let counts = Counts {
         wrappers: wrappers.len(),
@@ -85,6 +104,7 @@ pub fn build_schema_with_code(
         },
         layouts,
         unions: native.unions,
+        root_rules,
         code,
         reader_offsets: native.reader_offsets,
     })

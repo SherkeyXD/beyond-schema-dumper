@@ -83,6 +83,9 @@ pub struct WrapperSchema {
     /// `has_deserialize` is false and at least one wrapper lists this target as `parent_type`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_union_base: bool,
+    /// Canonical key in `union-map` / `bundle.unions` when this type has a recovered union table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub union_key: Option<String>,
     /// Nested `T+TFormatter` MemoryPack wire (UTF-8 strings). Used when a
     /// wrapper field is native `ReadValue<T>` rather than the Beyond wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]

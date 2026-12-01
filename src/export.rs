@@ -1,3 +1,4 @@
+use crate::bundle::{build_runtime_bundle, RuntimeBundle};
 use crate::codegen;
 use crate::layout::{EnumLayout, TypeLayouts, UnmanagedLayout};
 use crate::metadata::Metadata;
@@ -28,6 +29,10 @@ pub struct ExportDiagnostics {
     pub skipped_union_tags: usize,
     pub union_base_count: usize,
     pub union_bases_without_table: usize,
+    pub root_exact_paths: usize,
+    pub root_path_patterns: usize,
+    pub root_dir_prefixes: usize,
+    pub root_basenames: usize,
     pub missing_types: usize,
     pub warnings: Vec<String>,
     pub critical_errors: Vec<String>,
@@ -62,6 +67,7 @@ pub struct ExportBundle {
     pub unions: Vec<UnionTable>,
     pub union_map: BTreeMap<String, BTreeMap<String, String>>,
     pub missing: MissingDocument,
+    pub runtime_bundle: RuntimeBundle,
     pub diagnostics: ExportDiagnostics,
 }
 
@@ -92,6 +98,7 @@ pub fn export_bundle(
     let mut schemas = built.doc;
     let layouts = built.layouts;
     let unions = built.unions;
+    let root_rules = built.root_rules;
     let code = built.code;
     let reader_offsets = built.reader_offsets;
     let protocol = protocol::build_protocol_from_code(pe, code.as_ref());
@@ -101,11 +108,19 @@ pub fn export_bundle(
     let union_map = native::decoder_union_map(&unions);
     let readme = output_readme(&schemas.counts, &unions, reg_source);
     let missing = collect_missing(&schemas.wrappers, &layouts, &unions);
+    let runtime_bundle = build_runtime_bundle(
+        &schemas,
+        &type_index,
+        &layouts,
+        &union_map,
+        &root_rules,
+        &protocol.string_pool,
+    );
     let diagnostics = build_export_diagnostics(
         pe,
         &schemas,
         &unions,
-        &union_map,
+        &runtime_bundle,
         code.as_ref(),
         reader_offsets,
         &missing,
@@ -121,6 +136,7 @@ pub fn export_bundle(
         unions,
         union_map,
         missing,
+        runtime_bundle,
         diagnostics,
     })
 }
@@ -129,11 +145,13 @@ fn build_export_diagnostics(
     pe: &PeImage,
     schemas: &SchemaDocument,
     unions: &[UnionTable],
-    union_map: &BTreeMap<String, BTreeMap<String, String>>,
+    runtime_bundle: &RuntimeBundle,
     code: Option<&codegen::CodeMap>,
     reader_offsets: native::ReaderOffsetsSummary,
     missing: &MissingDocument,
 ) -> ExportDiagnostics {
+    let union_map = &runtime_bundle.unions;
+    let root_rules = &runtime_bundle.root_rules;
     let has_executable_sections = pe.has_executable_sections();
     let (codegen_modules_loaded, codegen_modules_missing, codegen_source) = match code {
         Some(c) => (c.modules.len(), c.missing_modules.len(), c.source),
@@ -201,10 +219,26 @@ fn build_export_diagnostics(
         skipped_union_tags,
         union_base_count: union_bases.len(),
         union_bases_without_table,
+        root_exact_paths: root_rules.exact_paths.len(),
+        root_path_patterns: root_rules.path_patterns.len(),
+        root_dir_prefixes: root_rules.dir_prefixes.len(),
+        root_basenames: root_rules.basenames.len(),
         missing_types,
         warnings,
         critical_errors,
     }
+}
+
+pub fn write_runtime_bundle(
+    bundle: &ExportBundle,
+    out_dir: &Path,
+    format: ExportFormat,
+) -> Result<PathBuf> {
+    fs::create_dir_all(out_dir).with_context(|| format!("create {}", out_dir.display()))?;
+    let ext = format.extension();
+    let runtime_path = out_dir.join(format!("schema-bundle.{ext}"));
+    write_artifact(&runtime_path, &bundle.runtime_bundle, format)?;
+    Ok(runtime_path)
 }
 
 pub fn write_bundle(
@@ -214,6 +248,7 @@ pub fn write_bundle(
 ) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(out_dir).with_context(|| format!("create {}", out_dir.display()))?;
     let ext = format.extension();
+    let runtime_path = out_dir.join(format!("schema-bundle.{ext}"));
     let schemas_path = out_dir.join(format!("schemas.{ext}"));
     let index_path = out_dir.join(format!("type_index.{ext}"));
     let protocol_path = out_dir.join(format!("protocol.{ext}"));
@@ -234,6 +269,7 @@ pub fn write_bundle(
         &schemas_owned
     };
 
+    write_artifact(&runtime_path, &bundle.runtime_bundle, format)?;
     write_artifact(&schemas_path, schemas_ref, format)?;
     write_artifact(&index_path, &bundle.type_index, format)?;
     write_artifact(&protocol_path, &bundle.protocol, format)?;
@@ -248,6 +284,7 @@ pub fn write_bundle(
         File::create(&readme_path).with_context(|| format!("create {}", readme_path.display()))?;
     f.write_all(bundle.readme.as_bytes())?;
     Ok(vec![
+        runtime_path,
         schemas_path,
         index_path,
         protocol_path,

@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod codegen;
 pub mod context;
 pub mod decode;
@@ -15,11 +16,12 @@ pub mod type_index;
 pub mod typesys;
 pub mod wire;
 
+pub use bundle::RuntimeBundle;
 pub use context::Il2CppContext;
 pub use decode::{decode_document, decode_schema_json, decode_wrappers, DecodeOptions};
 pub use export::{
-    export_bundle, read_msgpack_lz4, write_bundle, write_msgpack_lz4, ExportBundle,
-    ExportDiagnostics, ExportFormat, MissingDocument, MissingItem,
+    export_bundle, read_msgpack_lz4, write_bundle, write_msgpack_lz4, write_runtime_bundle,
+    ExportBundle, ExportDiagnostics, ExportFormat, MissingDocument, MissingItem,
 };
 pub use metadata::Metadata;
 pub use pe::PeImage;

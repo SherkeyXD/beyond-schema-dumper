@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use beyond_schema_dumper::reg::LocateOptions;
 use beyond_schema_dumper::{
-    export_bundle, locate_metadata_registration, write_bundle, ExportFormat, Metadata, PeImage,
+    export_bundle, locate_metadata_registration, write_bundle, write_runtime_bundle, ExportFormat,
+    Metadata, PeImage,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -35,33 +36,39 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(clap::Args, Debug)]
+struct ExportArgs {
+    /// global-metadata.dat path
+    #[arg(long)]
+    metadata: PathBuf,
+    /// Windows GameAssembly.dll path
+    #[arg(long)]
+    gameassembly: PathBuf,
+    /// Output directory
+    #[arg(long)]
+    out: PathBuf,
+    /// Export format: json (default) or messagepack (msgpack, with lz4 compression)
+    #[arg(long, value_enum, default_value_t = CliFormat::Json)]
+    format: CliFormat,
+    /// Optional MetadataRegistration RVA override (hex or decimal, e.g. 0xC6A0F20)
+    #[arg(long, value_parser = parse_u64_arg)]
+    meta_reg_rva: Option<u64>,
+    /// Fail if critical native probes (CodeMap, MemoryPackReader offsets, or unions) are unresolved
+    #[arg(long, default_value_t = false)]
+    strict: bool,
+    /// Write only the self-contained runtime bundle (schema-bundle.<ext>) for direct BydTools consumption
+    #[arg(long, default_value_t = false)]
+    runtime_only: bool,
+    /// Verbose diagnostic output
+    #[arg(short, long, default_value_t = false)]
+    verbose: bool,
+}
+
 #[derive(Subcommand, Debug)]
 #[command(disable_help_subcommand = true)]
 enum Cmd {
-    /// Write schemas, type_index, union-map, unmanaged, enums, type.cs, README.md
-    Export {
-        /// global-metadata.dat path
-        #[arg(long)]
-        metadata: PathBuf,
-        /// Windows GameAssembly.dll path
-        #[arg(long)]
-        gameassembly: PathBuf,
-        /// Output directory
-        #[arg(long)]
-        out: PathBuf,
-        /// Export format: json (default) or messagepack (msgpack, with lz4 compression)
-        #[arg(long, value_enum, default_value_t = CliFormat::Json)]
-        format: CliFormat,
-        /// Optional MetadataRegistration RVA override (hex or decimal, e.g. 0xC6A0F20)
-        #[arg(long, value_parser = parse_u64_arg)]
-        meta_reg_rva: Option<u64>,
-        /// Fail if critical native probes (CodeMap, MemoryPackReader offsets, or unions) are unresolved
-        #[arg(long, default_value_t = false)]
-        strict: bool,
-        /// Verbose diagnostic output
-        #[arg(short, long, default_value_t = false)]
-        verbose: bool,
-    },
+    /// Write schema-bundle, schemas, type_index, union-map, unmanaged, enums, type.cs, README.md
+    Export(ExportArgs),
 }
 
 fn parse_u64_arg(s: &str) -> std::result::Result<u64, String> {
@@ -81,35 +88,22 @@ fn parse_u64_arg(s: &str) -> std::result::Result<u64, String> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Export {
-            metadata,
-            gameassembly,
-            out,
-            format,
-            meta_reg_rva,
-            strict,
-            verbose,
-        } => cmd_export(
-            metadata,
-            gameassembly,
-            out,
-            format.into(),
-            meta_reg_rva,
-            strict,
-            verbose,
-        ),
+        Cmd::Export(args) => cmd_export(args),
     }
 }
 
-fn cmd_export(
-    metadata: PathBuf,
-    gameassembly: PathBuf,
-    out: PathBuf,
-    format: ExportFormat,
-    meta_reg_rva: Option<u64>,
-    strict: bool,
-    verbose: bool,
-) -> Result<()> {
+fn cmd_export(args: ExportArgs) -> Result<()> {
+    let ExportArgs {
+        metadata,
+        gameassembly,
+        out,
+        format,
+        meta_reg_rva,
+        strict,
+        runtime_only,
+        verbose,
+    } = args;
+    let format: ExportFormat = format.into();
     let start_time = std::time::Instant::now();
     if !metadata.is_file() {
         bail!("metadata file not found: {}", metadata.display());
@@ -164,7 +158,7 @@ fn cmd_export(
     let diag = &bundle.diagnostics;
     if verbose {
         eprintln!(
-            "diagnostics: code_modules={} (missing={}, source={}), reader_offsets=(remaining={:?}, advance={:?}, type_klass={:?}), unions={} (skipped_tags={}), missing_types={}",
+            "diagnostics: code_modules={} (missing={}, source={}), reader_offsets=(remaining={:?}, advance={:?}, type_klass={:?}), unions={} (skipped_tags={}), roots=(exact={}, pattern={}, dir={}, basename={}), missing_types={}",
             diag.codegen_modules_loaded,
             diag.codegen_modules_missing,
             diag.codegen_source,
@@ -173,6 +167,10 @@ fn cmd_export(
             diag.reader_offsets.type_klass,
             diag.unions_recovered,
             diag.skipped_union_tags,
+            diag.root_exact_paths,
+            diag.root_path_patterns,
+            diag.root_dir_prefixes,
+            diag.root_basenames,
             diag.missing_types,
         );
     }
@@ -189,7 +187,11 @@ fn cmd_export(
             diag.critical_errors.join("; ")
         );
     }
-    let files = write_bundle(&bundle, &out, format).context("write output files")?;
+    let files = if runtime_only {
+        vec![write_runtime_bundle(&bundle, &out, format).context("write runtime bundle")?]
+    } else {
+        write_bundle(&bundle, &out, format).context("write output files")?
+    };
 
     println!(
         "wrote {} wrappers ({} files) to {} in {:.2?}",
