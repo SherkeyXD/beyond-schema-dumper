@@ -158,7 +158,7 @@ fn cmd_export(args: ExportArgs) -> Result<()> {
     let diag = &bundle.diagnostics;
     if verbose {
         eprintln!(
-            "diagnostics: code_modules={} (missing={}, source={}), reader_offsets=(remaining={:?}, advance={:?}, type_klass={:?}), unions={} (skipped_tags={}), roots=(exact={}, dir={}, basename={}), missing_types={}",
+            "diagnostics: code_modules={} (missing={}, source={}), reader_offsets=(remaining={:?}, advance={:?}, type_klass={:?}), unions={} (skipped_tags={}), roots=(exact={}, pattern={}, dir={}, basename={}), missing_types={}",
             diag.codegen_modules_loaded,
             diag.codegen_modules_missing,
             diag.codegen_source,
@@ -168,6 +168,7 @@ fn cmd_export(args: ExportArgs) -> Result<()> {
             diag.unions_recovered,
             diag.skipped_union_tags,
             diag.root_exact_paths,
+            diag.root_path_patterns,
             diag.root_dir_prefixes,
             diag.root_basenames,
             diag.missing_types,

@@ -64,7 +64,14 @@ pub fn build_schema_with_code(
     let root_rules = if pe.has_executable_sections() {
         let pdata = native::disasm::PdataIndex::load(ctx.pe);
         let method_owner_td = native::build_method_owner_table(&ctx);
-        native::roots::extract_root_rules(&mut ctx, &pdata, &wrappers, &markers, &method_owner_td)
+        native::roots::extract_root_rules(
+            &mut ctx,
+            &pdata,
+            code.as_ref(),
+            &wrappers,
+            &markers,
+            &method_owner_td,
+        )
     } else {
         native::RootRules::default()
     };

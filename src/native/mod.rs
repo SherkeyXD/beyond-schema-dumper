@@ -51,6 +51,13 @@ pub struct NativeFacts {
     /// `*ForMemoryPack.Deserialize` is called directly from that parent.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nested_formatters: BTreeMap<String, BTreeSet<String>>,
+    /// Element types whose closed collection formatters (`HashSetFormatter<T>`,
+    /// `ListFormatter<T>`, `CollectionFormatter<T>`, `ArrayFormatter<T>`) read via Formatter.
+    #[serde(skip)]
+    pub generic_formatter_elems: BTreeSet<String>,
+    /// Element types whose closed collection formatters read via `ReadUnmanagedArray`.
+    #[serde(skip)]
+    pub generic_memcpy_elems: BTreeSet<String>,
     /// Dynamically resolved MemoryPackReader offsets (diagnostic visibility).
     #[serde(default)]
     pub reader_offsets: ReaderOffsetsSummary,
@@ -223,10 +230,93 @@ pub fn analyze(
         }
     }
 
+    let wrapper_targets: HashSet<String> = wrapper_td_to_target.values().cloned().collect();
+    for method in &code.methods {
+        if method.name != "Deserialize" {
+            continue;
+        }
+        let Some(elem) = collection_formatter_elem(&method.declaring_name) else {
+            continue;
+        };
+        if !wrapper_targets.contains(&elem) || !seen_va.insert(method.va) {
+            continue;
+        }
+        let regions = disasm::collect_function_regions_bounded(
+            ctx.pe,
+            &pdata,
+            method.va,
+            16,
+            Some(&known_entries),
+        );
+        let mut used_memcpy = false;
+        let mut used_formatter = false;
+        let mut nested_tmp: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for region in &regions {
+            if region.bytes.len() < 16 {
+                continue;
+            }
+            let specs = typeinfo::scan_region_methodspecs(ctx, &region.instrs, &method_owner_td);
+            if specs.unmanaged_array_elems.contains(&elem) {
+                used_memcpy = true;
+            }
+            for ty in &specs.read_value_types {
+                if normalize_wrapper_type(ty, &declaring_to_target) == elem {
+                    used_formatter = true;
+                }
+            }
+            for td in &specs.referenced_typeinfo_tds {
+                if wrapper_td_to_target.get(td) == Some(&elem) {
+                    used_formatter = true;
+                }
+            }
+            collections::record_nested_formatters_in_region(
+                ctx.pe,
+                &method.declaring_name,
+                &region.instrs,
+                &method_by_va,
+                &declaring_to_target,
+                &mut nested_tmp,
+            );
+            if nested_tmp
+                .get(&method.declaring_name)
+                .is_some_and(|s| s.contains(&elem))
+            {
+                used_formatter = true;
+            }
+        }
+        if used_memcpy {
+            facts.generic_memcpy_elems.insert(elem.clone());
+        }
+        if used_formatter && !used_memcpy {
+            facts.generic_formatter_elems.insert(elem);
+        }
+    }
+
     facts.unions = unions::finalize_unions(raw_unions);
     facts.memorypack_wires =
         formatter_wire::recover_memorypack_wires(ctx, code, &pdata, &syms, &method_by_va);
     facts
+}
+
+fn collection_formatter_elem(declaring_name: &str) -> Option<String> {
+    let (head, args) = crate::wire::split_generic(declaring_name.trim())?;
+    if args.len() != 1 {
+        return None;
+    }
+    let leaf = head.rsplit(['.', '+']).next().unwrap_or(head);
+    if matches!(
+        leaf,
+        "HashSetFormatter`1"
+            | "ListFormatter`1"
+            | "CollectionFormatter`1"
+            | "ArrayFormatter`1"
+            | "ReadOnlyListFormatter`1"
+            | "ReadOnlyCollectionFormatter`1"
+    ) {
+        Some(args[0].trim().to_string())
+    } else {
+        None
+    }
 }
 
 pub fn build_method_owner_table(ctx: &Il2CppContext<'_>) -> Vec<usize> {

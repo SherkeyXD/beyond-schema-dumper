@@ -2,7 +2,7 @@ use crate::context::Il2CppContext;
 use crate::native::disasm::decode_slice;
 use crate::pe::PeImage;
 use crate::typesys::TypeSystem;
-use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind};
 use std::collections::BTreeSet;
 
 /// Extract the first IL2CPP metadata TypeInfo token loaded via `mov reg64, [rip+disp32]`.
@@ -126,92 +126,81 @@ pub fn scan_region_methodspecs(
     method_owner_td: &[usize],
 ) -> RegionMethodSpecs {
     let mut out = RegionMethodSpecs::default();
+    let has_methodspecs = ctx.reg.method_specs != 0 && ctx.reg.method_specs_count != 0;
     for ins in instrs {
-        if ins.mnemonic() == Mnemonic::Mov
-            && ins.op0_kind() == OpKind::Register
-            && ins.is_ip_rel_memory_operand()
+        if ins.mnemonic() != Mnemonic::Mov
+            || ins.op0_kind() != OpKind::Register
+            || !ins.is_ip_rel_memory_operand()
         {
-            if let Some(enc) = ctx.pe.read_u64_va(ins.ip_rel_memory_address()) {
-                if enc & 1 != 0 && ((enc >> 29) & 7) == 1 {
-                    let type_index = ((enc >> 1) & 0x0FFF_FFFF) as i32;
-                    if let Some(td) = ctx.ts.typedef_index_of(type_index) {
-                        out.referenced_typeinfo_tds.insert(td as usize);
-                    }
-                }
-            }
-        }
-    }
-    if ctx.reg.method_specs == 0 || ctx.reg.method_specs_count == 0 {
-        return out;
-    }
-    for (i, ins) in instrs.iter().enumerate() {
-        if ins.mnemonic() != Mnemonic::Call {
             continue;
         }
-        let mut matched = None;
-        for prev in instrs[i.saturating_sub(16)..i].iter().rev() {
-            if matches!(
-                prev.flow_control(),
-                FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
-            ) {
-                break;
-            }
-            if prev.mnemonic() == Mnemonic::Mov
-                && prev.op0_kind() == OpKind::Register
-                && !matches!(prev.op0_register(), Register::RCX | Register::ECX)
-                && prev.is_ip_rel_memory_operand()
-            {
-                if let Some(ms) =
-                    decode_methodspec(ctx, prev.ip_rel_memory_address(), method_owner_td)
-                {
-                    matched = Some(ms);
-                    break;
-                }
-            }
-        }
-        let Some(ms) = matched else {
+        let slot = ins.ip_rel_memory_address();
+        let Some(enc) = ctx.pe.read_u64_va(slot) else {
             continue;
         };
-        if ms.method_args.len() == 1 {
-            let arg = &ms.method_args[0];
-            match ms.method_name.as_str() {
-                "ReadUnmanagedArray" => {
-                    out.unmanaged_array_elems.insert(arg.clone());
-                }
-                "ReadUnmanaged" => {
-                    out.read_unmanaged_types.insert(arg.clone());
-                }
-                "ReadPackable" | "ReadValue" | "GetFormatter" => {
-                    out.non_memcpy_collections.insert(arg.clone());
-                    out.read_value_types.insert(arg.clone());
-                }
-                "ReadArray" => {
-                    out.non_memcpy_collections.insert(format!("{arg}[]"));
-                    out.formatter_collection_elems.insert(arg.clone());
-                }
-                "ReadList" | "ReadCollection" => {
-                    out.non_memcpy_collections.insert(arg.clone());
-                    out.formatter_collection_elems.insert(arg.clone());
-                }
-                _ => {}
+        if enc & 1 == 0 {
+            continue;
+        }
+        let usage = ((enc >> 29) & 7) as u32;
+        if usage == 1 {
+            let type_index = ((enc >> 1) & 0x0FFF_FFFF) as i32;
+            if let Some(td) = ctx.ts.typedef_index_of(type_index) {
+                out.referenced_typeinfo_tds.insert(td as usize);
             }
-        } else if ms.class_args.len() == 1 && ms.method_name == "Deserialize" {
-            let arg = &ms.class_args[0];
-            let decl = ms.declaring_type.as_str();
-            if decl.contains("ListFormatter")
-                || decl.contains("CollectionFormatter")
-                || decl.contains("HashSetFormatter")
-            {
-                out.non_memcpy_collections
-                    .insert(format!("System.Collections.Generic.List`1<{arg}>"));
-                out.formatter_collection_elems.insert(arg.clone());
-            } else if decl.contains("ArrayFormatter") {
-                out.non_memcpy_collections.insert(format!("{arg}[]"));
-                out.formatter_collection_elems.insert(arg.clone());
-            } else if decl.contains("Formatter") {
-                out.read_value_types.insert(arg.clone());
+        } else if usage == 6 && has_methodspecs {
+            if let Some(ms) = decode_methodspec(ctx, slot, method_owner_td) {
+                record_methodspec(&ms, &mut out);
             }
         }
     }
     out
+}
+
+fn record_methodspec(ms: &DecodedMethodSpec, out: &mut RegionMethodSpecs) {
+    if matches!(
+        ms.method_name.as_str(),
+        "RegisterFormatter" | "Register" | "GetType" | "ToString" | "Equals" | "GetHashCode"
+    ) {
+        return;
+    }
+    if ms.method_args.len() == 1 {
+        let arg = &ms.method_args[0];
+        match ms.method_name.as_str() {
+            "ReadUnmanagedArray" => {
+                out.unmanaged_array_elems.insert(arg.clone());
+            }
+            "ReadUnmanaged" => {
+                out.read_unmanaged_types.insert(arg.clone());
+            }
+            "ReadPackable" | "ReadValue" | "GetFormatter" => {
+                out.non_memcpy_collections.insert(arg.clone());
+                out.read_value_types.insert(arg.clone());
+            }
+            "ReadArray" => {
+                out.non_memcpy_collections.insert(format!("{arg}[]"));
+                out.formatter_collection_elems.insert(arg.clone());
+            }
+            "ReadList" | "ReadCollection" => {
+                out.non_memcpy_collections.insert(arg.clone());
+                out.formatter_collection_elems.insert(arg.clone());
+            }
+            _ => {}
+        }
+    } else if ms.class_args.len() == 1 && ms.method_name == "Deserialize" {
+        let arg = &ms.class_args[0];
+        let decl = ms.declaring_type.as_str();
+        if decl.contains("ListFormatter")
+            || decl.contains("CollectionFormatter")
+            || decl.contains("HashSetFormatter")
+        {
+            out.non_memcpy_collections
+                .insert(format!("System.Collections.Generic.List`1<{arg}>"));
+            out.formatter_collection_elems.insert(arg.clone());
+        } else if decl.contains("ArrayFormatter") {
+            out.non_memcpy_collections.insert(format!("{arg}[]"));
+            out.formatter_collection_elems.insert(arg.clone());
+        } else if decl.contains("Formatter") {
+            out.read_value_types.insert(arg.clone());
+        }
+    }
 }

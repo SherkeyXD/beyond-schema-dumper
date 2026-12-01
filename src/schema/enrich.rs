@@ -98,7 +98,9 @@ fn apply_collection_encodings(
         .collect();
 
     let mut memcpy_sites: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fmt_sites: BTreeMap<String, usize> = BTreeMap::new();
     let mut array_sites: BTreeMap<String, usize> = BTreeMap::new();
+    let mut nested_fmt_elems: HashSet<String> = HashSet::new();
     for w in wrappers.iter_mut() {
         let strides = strides_idx.collect_for(w);
         let unm_elems = unm_elems_idx.collect_for(w);
@@ -106,41 +108,109 @@ fn apply_collection_encodings(
         let fmt_elems = fmt_elems_idx.collect_for(w);
         let nested_fmts = nested_fmt_idx.collect_for(w);
         for member in &mut w.wire_order {
-            let Some(elem) = wire::collection_elem(&member.ty) else {
-                continue;
-            };
-            let Some(payload) = unmanaged.get(&elem).map(|l| l.payload_size) else {
-                continue;
-            };
-            *array_sites.entry(elem.clone()).or_insert(0) += 1;
-            let ty_trimmed = member.ty.trim();
-            let has_formatter_evidence = non_memcpy.contains(ty_trimmed)
-                || non_memcpy.contains(&elem)
-                || fmt_elems.contains(&elem)
-                || nested_fmts.contains(&elem);
-            if has_formatter_evidence {
-                if wrapper_targets.contains(&elem) {
-                    member.collection_encoding = Some(CollectionEncoding::Formatter);
+            if let Some(elem) = wire::collection_elem(&member.ty) {
+                if let Some(payload) = unmanaged.get(&elem).map(|l| l.payload_size) {
+                    *array_sites.entry(elem.clone()).or_insert(0) += 1;
+                    let ty_trimmed = member.ty.trim();
+                    let has_formatter_evidence = non_memcpy.contains(ty_trimmed)
+                        || non_memcpy.contains(&elem)
+                        || fmt_elems.contains(&elem)
+                        || nested_fmts.contains(&elem);
+                    if has_formatter_evidence {
+                        if wrapper_targets.contains(&elem) {
+                            member.collection_encoding = Some(CollectionEncoding::Formatter);
+                            *fmt_sites.entry(elem).or_insert(0) += 1;
+                        }
+                        continue;
+                    }
+                    let is_raw_array = ty_trimmed.ends_with("[]");
+                    if is_raw_array && (unm_elems.contains(&elem) || strides.contains(&payload)) {
+                        member.collection_encoding = Some(CollectionEncoding::Memcpy);
+                        *memcpy_sites.entry(elem).or_insert(0) += 1;
+                    }
+                    continue;
                 }
-                continue;
             }
-            let is_raw_array = ty_trimmed.ends_with("[]");
-            if is_raw_array && (unm_elems.contains(&elem) || strides.contains(&payload)) {
-                member.collection_encoding = Some(CollectionEncoding::Memcpy);
-                *memcpy_sites.entry(elem).or_insert(0) += 1;
+            let mut nested_elems = Vec::new();
+            collect_nested_collection_elems(&member.ty, &mut nested_elems);
+            for elem in nested_elems {
+                if unmanaged.contains_key(&elem)
+                    && (fmt_elems.contains(&elem)
+                        || nested_fmts.contains(&elem)
+                        || non_memcpy.contains(&elem))
+                {
+                    nested_fmt_elems.insert(elem);
+                }
             }
         }
     }
-    // Type-level memcpy only when every T[] / List<T> site on a wrapper that
-    // owns such a field used a native memcpy reader. Mixed sites (GameplayTag
-    // bornTag memcpy vs npcMontages formatter) stay field-level only.
+    // Type-level encoding applies uniformly when every collection site agrees:
+    // - all direct sites use Memcpy (and no Formatter evidence contradicts it) -> Memcpy
+    // - 0 Memcpy sites and native Formatter evidence exists (direct, nested, or generic) -> Formatter
     for (elem, total) in array_sites {
-        let n = memcpy_sites.get(&elem).copied().unwrap_or(0);
-        if n > 0 && n == total {
+        let n_memcpy = memcpy_sites.get(&elem).copied().unwrap_or(0);
+        let n_fmt = fmt_sites.get(&elem).copied().unwrap_or(0);
+        let generic_fmt = native.generic_formatter_elems.contains(&elem);
+        let generic_memcpy = native.generic_memcpy_elems.contains(&elem);
+        if n_memcpy > 0
+            && n_memcpy == total
+            && n_fmt == 0
+            && !generic_fmt
+            && !nested_fmt_elems.contains(&elem)
+        {
             if let Some(layout) = unmanaged.get_mut(&elem) {
                 layout.collection_encoding = Some(CollectionEncoding::Memcpy);
             }
+        } else if n_memcpy == 0
+            && !generic_memcpy
+            && (n_fmt > 0 || generic_fmt || nested_fmt_elems.contains(&elem))
+            && wrapper_targets.contains(&elem)
+        {
+            if let Some(layout) = unmanaged.get_mut(&elem) {
+                layout.collection_encoding = Some(CollectionEncoding::Formatter);
+            }
         }
+    }
+    for elem in native
+        .generic_formatter_elems
+        .iter()
+        .chain(nested_fmt_elems.iter())
+    {
+        if !memcpy_sites.contains_key(elem)
+            && !native.generic_memcpy_elems.contains(elem)
+            && wrapper_targets.contains(elem)
+        {
+            if let Some(layout) = unmanaged.get_mut(elem) {
+                layout
+                    .collection_encoding
+                    .get_or_insert(CollectionEncoding::Formatter);
+            }
+        }
+    }
+}
+
+fn collect_nested_collection_elems(ty: &str, out: &mut Vec<String>) {
+    match wire::classify(ty) {
+        wire::WireKind::Dictionary { key, value } => {
+            if let Some(e) = wire::collection_elem(&key) {
+                out.push(e);
+            } else {
+                collect_nested_collection_elems(&key, out);
+            }
+            if let Some(e) = wire::collection_elem(&value) {
+                out.push(e);
+            } else {
+                collect_nested_collection_elems(&value, out);
+            }
+        }
+        wire::WireKind::List { elem } | wire::WireKind::Nullable { inner: elem } => {
+            if let Some(e) = wire::collection_elem(&elem) {
+                out.push(e);
+            } else {
+                collect_nested_collection_elems(&elem, out);
+            }
+        }
+        _ => {}
     }
 }
 
