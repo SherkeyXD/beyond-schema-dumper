@@ -46,11 +46,15 @@ pub fn build_schema_with_code(
     }
     let mut layouts = layout::collect_layouts(&mut ctx, &referenced);
 
-    let code = if pe.has_executable_sections() {
+    let mut code = if pe.has_executable_sections() {
         Some(codegen::load_code_map(pe, meta).context("load IL2CPP CodeMap from GameAssembly")?)
     } else {
         None
     };
+    let method_owner_td = native::build_method_owner_table(&ctx);
+    if let Some(c) = code.as_mut() {
+        c.populate_generic_methods(&mut ctx, &method_owner_td);
+    }
     let native = match code.as_ref() {
         Some(c) => native::analyze(&mut ctx, c, &lookup),
         None => native::NativeFacts::default(),
@@ -63,7 +67,6 @@ pub fn build_schema_with_code(
 
     let root_rules = if pe.has_executable_sections() {
         let pdata = native::disasm::PdataIndex::load(ctx.pe);
-        let method_owner_td = native::build_method_owner_table(&ctx);
         native::roots::extract_root_rules(
             &mut ctx,
             &pdata,

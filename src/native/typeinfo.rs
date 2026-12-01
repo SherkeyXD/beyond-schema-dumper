@@ -70,19 +70,13 @@ fn decode_generic_inst_names(
     out
 }
 
-/// Decode an IL2CPP MethodSpec metadata slot (`usage == 6`).
-pub fn decode_methodspec(
+/// Decode an IL2CPP `MethodSpec` index (`MetadataRegistration.method_specs[idx]`).
+pub fn decode_methodspec_by_index(
     ctx: &mut Il2CppContext<'_>,
-    slot: u64,
+    idx: i32,
     method_owner_td: &[usize],
 ) -> Option<DecodedMethodSpec> {
-    let enc = ctx.pe.read_u64_va(slot)?;
-    if enc & 1 == 0 {
-        return None;
-    }
-    let usage = ((enc >> 29) & 7) as u32;
-    let idx = ((enc >> 1) & 0x0FFF_FFFF) as i32;
-    if usage != 6 || idx < 0 || idx as u64 >= ctx.reg.method_specs_count {
+    if idx < 0 || idx as u64 >= ctx.reg.method_specs_count {
         return None;
     }
     let ms_va = ctx.reg.method_specs + idx as u64 * 12;
@@ -105,6 +99,24 @@ pub fn decode_methodspec(
         class_args: decode_generic_inst_names(&mut ctx.ts, insts_va, insts_count, c_idx),
         method_args: decode_generic_inst_names(&mut ctx.ts, insts_va, insts_count, m_idx),
     })
+}
+
+/// Decode an IL2CPP MethodSpec metadata slot (`usage == 6`).
+pub fn decode_methodspec(
+    ctx: &mut Il2CppContext<'_>,
+    slot: u64,
+    method_owner_td: &[usize],
+) -> Option<DecodedMethodSpec> {
+    let enc = ctx.pe.read_u64_va(slot)?;
+    if enc & 1 == 0 {
+        return None;
+    }
+    let usage = ((enc >> 29) & 7) as u32;
+    let idx = ((enc >> 1) & 0x0FFF_FFFF) as i32;
+    if usage != 6 {
+        return None;
+    }
+    decode_methodspec_by_index(ctx, idx, method_owner_td)
 }
 
 /// Call-site MethodSpec & TypeInfo usage recovered from a function region:
@@ -146,6 +158,13 @@ pub fn scan_region_methodspecs(
             let type_index = ((enc >> 1) & 0x0FFF_FFFF) as i32;
             if let Some(td) = ctx.ts.typedef_index_of(type_index) {
                 out.referenced_typeinfo_tds.insert(td as usize);
+            }
+        } else if usage == 3 {
+            let method_idx = ((enc >> 1) & 0x0FFF_FFFF) as usize;
+            if let Some(&owner_td) = method_owner_td.get(method_idx) {
+                if owner_td < ctx.meta.type_defs.len() {
+                    out.referenced_typeinfo_tds.insert(owner_td);
+                }
             }
         } else if usage == 6 && has_methodspecs {
             if let Some(ms) = decode_methodspec(ctx, slot, method_owner_td) {

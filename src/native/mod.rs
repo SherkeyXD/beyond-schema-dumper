@@ -58,6 +58,10 @@ pub struct NativeFacts {
     /// Element types whose closed collection formatters read via `ReadUnmanagedArray`.
     #[serde(skip)]
     pub generic_memcpy_elems: BTreeSet<String>,
+    /// `(key_type, val_type)` dictionary pairs whose closed `DictionaryFormatter<K, V>.Deserialize`
+    /// reads unmanaged `val_type` via `*ForMemoryPack` / `ReadPackable<V>` instead of `ReadUnmanaged<V>`.
+    #[serde(skip)]
+    pub dict_formatter_pairs: BTreeSet<(String, String)>,
     /// Dynamically resolved MemoryPackReader offsets (diagnostic visibility).
     #[serde(default)]
     pub reader_offsets: ReaderOffsetsSummary,
@@ -108,7 +112,7 @@ pub fn analyze(
             ctx.pe,
             &pdata,
             method.va,
-            16,
+            64,
             Some(&known_entries),
         );
 
@@ -231,64 +235,57 @@ pub fn analyze(
     }
 
     let wrapper_targets: HashSet<String> = wrapper_td_to_target.values().cloned().collect();
-    for method in &code.methods {
-        if method.name != "Deserialize" {
+    let generic_vas: BTreeSet<u64> = code
+        .generic_methods
+        .iter()
+        .map(|gm| gm.va)
+        .chain(known_entries.iter().copied())
+        .collect();
+    for gm in &code.generic_methods {
+        if gm.method_name != "Deserialize" {
             continue;
         }
-        let Some(elem) = collection_formatter_elem(&method.declaring_name) else {
-            continue;
-        };
-        if !wrapper_targets.contains(&elem) || !seen_va.insert(method.va) {
-            continue;
-        }
-        let regions = disasm::collect_function_regions_bounded(
-            ctx.pe,
-            &pdata,
-            method.va,
-            16,
-            Some(&known_entries),
-        );
-        let mut used_memcpy = false;
-        let mut used_formatter = false;
-        let mut nested_tmp: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for region in &regions {
-            if region.bytes.len() < 16 {
+        if let Some(elem) = generic_collection_elem(gm) {
+            if !wrapper_targets.contains(&elem) || !seen_va.insert(gm.va) {
                 continue;
             }
-            let specs = typeinfo::scan_region_methodspecs(ctx, &region.instrs, &method_owner_td);
-            if specs.unmanaged_array_elems.contains(&elem) {
-                used_memcpy = true;
-            }
-            for ty in &specs.read_value_types {
-                if normalize_wrapper_type(ty, &declaring_to_target) == elem {
-                    used_formatter = true;
-                }
-            }
-            for td in &specs.referenced_typeinfo_tds {
-                if wrapper_td_to_target.get(td) == Some(&elem) {
-                    used_formatter = true;
-                }
-            }
-            collections::record_nested_formatters_in_region(
-                ctx.pe,
-                &method.declaring_name,
-                &region.instrs,
+            let (used_memcpy, used_formatter) = probe_generic_formatter_va(
+                ctx,
+                &pdata,
+                &generic_vas,
+                &method_owner_td,
                 &method_by_va,
                 &declaring_to_target,
-                &mut nested_tmp,
+                &wrapper_td_to_target,
+                gm.va,
+                &gm.declaring_type,
+                &elem,
             );
-            if nested_tmp
-                .get(&method.declaring_name)
-                .is_some_and(|s| s.contains(&elem))
-            {
-                used_formatter = true;
+            if used_memcpy {
+                facts.generic_memcpy_elems.insert(elem.clone());
             }
-        }
-        if used_memcpy {
-            facts.generic_memcpy_elems.insert(elem.clone());
-        }
-        if used_formatter && !used_memcpy {
-            facts.generic_formatter_elems.insert(elem);
+            if used_formatter && !used_memcpy {
+                facts.generic_formatter_elems.insert(elem);
+            }
+        } else if let Some((key, val)) = generic_dict_pair(gm) {
+            if !wrapper_targets.contains(&val) || !seen_va.insert(gm.va) {
+                continue;
+            }
+            let (used_memcpy, used_formatter) = probe_generic_formatter_va(
+                ctx,
+                &pdata,
+                &generic_vas,
+                &method_owner_td,
+                &method_by_va,
+                &declaring_to_target,
+                &wrapper_td_to_target,
+                gm.va,
+                &gm.declaring_type,
+                &val,
+            );
+            if used_formatter && !used_memcpy {
+                facts.dict_formatter_pairs.insert((key, val));
+            }
         }
     }
 
@@ -298,12 +295,69 @@ pub fn analyze(
     facts
 }
 
-fn collection_formatter_elem(declaring_name: &str) -> Option<String> {
-    let (head, args) = crate::wire::split_generic(declaring_name.trim())?;
-    if args.len() != 1 {
+#[allow(clippy::too_many_arguments)]
+fn probe_generic_formatter_va(
+    ctx: &mut Il2CppContext<'_>,
+    pdata: &disasm::PdataIndex,
+    known_entries: &BTreeSet<u64>,
+    method_owner_td: &[usize],
+    method_by_va: &BTreeMap<u64, &MethodVa>,
+    declaring_to_target: &BTreeMap<String, String>,
+    wrapper_td_to_target: &BTreeMap<usize, String>,
+    va: u64,
+    declaring_type: &str,
+    elem: &str,
+) -> (bool, bool) {
+    let regions =
+        disasm::collect_function_regions_bounded(ctx.pe, pdata, va, 32, Some(known_entries));
+    let mut used_memcpy = false;
+    let mut used_formatter = false;
+    let mut nested_tmp: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for region in &regions {
+        if region.bytes.len() < 16 {
+            continue;
+        }
+        let specs = typeinfo::scan_region_methodspecs(ctx, &region.instrs, method_owner_td);
+        if specs.unmanaged_array_elems.contains(elem) || specs.read_unmanaged_types.contains(elem) {
+            used_memcpy = true;
+        }
+        for ty in &specs.read_value_types {
+            if normalize_wrapper_type(ty, declaring_to_target) == elem {
+                used_formatter = true;
+            }
+        }
+        for td in &specs.referenced_typeinfo_tds {
+            if wrapper_td_to_target.get(td).is_some_and(|t| t == elem) {
+                used_formatter = true;
+            }
+        }
+        collections::record_nested_formatters_in_region(
+            ctx.pe,
+            declaring_type,
+            &region.instrs,
+            method_by_va,
+            declaring_to_target,
+            &mut nested_tmp,
+        );
+        if nested_tmp
+            .get(declaring_type)
+            .is_some_and(|s| s.contains(elem))
+        {
+            used_formatter = true;
+        }
+    }
+    (used_memcpy, used_formatter)
+}
+
+fn generic_collection_elem(gm: &crate::codegen::GenericMethodVa) -> Option<String> {
+    if gm.class_args.len() != 1 {
         return None;
     }
-    let leaf = head.rsplit(['.', '+']).next().unwrap_or(head);
+    let leaf = gm
+        .declaring_type
+        .rsplit(['.', '+'])
+        .next()
+        .unwrap_or(&gm.declaring_type);
     if matches!(
         leaf,
         "HashSetFormatter`1"
@@ -313,7 +367,33 @@ fn collection_formatter_elem(declaring_name: &str) -> Option<String> {
             | "ReadOnlyListFormatter`1"
             | "ReadOnlyCollectionFormatter`1"
     ) {
-        Some(args[0].trim().to_string())
+        Some(gm.class_args[0].trim().to_string())
+    } else {
+        None
+    }
+}
+
+fn generic_dict_pair(gm: &crate::codegen::GenericMethodVa) -> Option<(String, String)> {
+    if gm.class_args.len() != 2 {
+        return None;
+    }
+    let leaf = gm
+        .declaring_type
+        .rsplit(['.', '+'])
+        .next()
+        .unwrap_or(&gm.declaring_type);
+    if matches!(
+        leaf,
+        "DictionaryFormatter`2"
+            | "ReadOnlyDictionaryFormatter`2"
+            | "ConcurrentDictionaryFormatter`2"
+            | "SerializeFieldDictionaryFormatter`2"
+            | "KeyValuePairFormatter`2"
+    ) {
+        Some((
+            gm.class_args[0].trim().to_string(),
+            gm.class_args[1].trim().to_string(),
+        ))
     } else {
         None
     }

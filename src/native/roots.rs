@@ -36,6 +36,7 @@ enum PathKind {
     PathPattern(String),
     DirPrefix(String),
     Basename(String),
+    BareSuffixToken(String),
     BareStem(String),
 }
 
@@ -117,6 +118,11 @@ const STEM_SUFFIXES: &[&str] = &[
     "Index",
 ];
 
+const TOKEN_STOPWORDS: &[&str] = &[
+    "data", "json", "config", "table", "system", "the", "for", "and", "info", "type", "item",
+    "base", "runtime", "beyond", "gameplay", "core", "view",
+];
+
 struct RootTargetLookup<'a> {
     concrete_targets: &'a HashSet<String>,
     marker_targets: &'a HashSet<String>,
@@ -127,7 +133,8 @@ struct RootTargetLookup<'a> {
 /// Extract native `JsonData` path -> root type mappings by scanning executable
 /// sections for RIP-relative IL2CPP metadata usage loads (`usage == 5` StringLiteral,
 /// `usage == 1` TypeInfo, `usage == 2` Il2CppType, `usage == 3` MethodInfo,
-/// `usage == 6` MethodSpec) and direct `call` targets within `.pdata` functions.
+/// `usage == 6` MethodSpec), direct `call` graphs (forward & reverse), closed
+/// generic methods, and enclosing class hierarchy/sibling context.
 pub fn extract_root_rules(
     ctx: &mut Il2CppContext<'_>,
     pdata: &PdataIndex,
@@ -291,24 +298,63 @@ pub fn extract_root_rules(
         }
     }
 
-    // Build per-function unique type summaries + method owning targets so functions
-    // that pass path literals to a helper or own their own loader inherit type evidence.
-    let fn_unique_types = summarize_function_types(&fn_events, &marker_targets);
     let mut method_owner_by_va: HashMap<u64, &MethodVa> = HashMap::new();
+    let mut generic_target_by_va: HashMap<u64, String> = HashMap::new();
+    let mut generic_td_by_va: HashMap<u64, usize> = HashMap::new();
     if let Some(code_map) = code {
         for m in &code_map.methods {
             method_owner_by_va.insert(m.va, m);
         }
+        for gm in &code_map.generic_methods {
+            generic_td_by_va.insert(gm.va, gm.declaring_typedef_index);
+            if matches!(
+                gm.method_name.as_str(),
+                "RegisterFormatter"
+                    | "Register"
+                    | "GetType"
+                    | "ToString"
+                    | "Equals"
+                    | "GetHashCode"
+            ) {
+                continue;
+            }
+            let mut cands = HashSet::new();
+            for arg in gm.method_args.iter().chain(gm.class_args.iter()) {
+                collect_targets_in_type_name(arg, &lookup, &mut cands, 0);
+            }
+            if let Some(target) = pick_single_or_marker_target(cands, &marker_targets) {
+                if let Some(f) = pdata.bounds(ctx.pe, gm.va) {
+                    generic_target_by_va.insert(f.begin_va, target.clone());
+                }
+                generic_target_by_va.insert(gm.va, target);
+            }
+        }
     }
 
-    // Enrich functions that contain path literals using their direct `call` targets
-    // and their own declaring type when no explicit TypeInfo/MethodSpec is present.
+    // Seed closed generic functions that directly contain Path literals with their generic arg type.
+    for (&fva, target) in &generic_target_by_va {
+        if let Some(evs) = fn_events.get_mut(&fva) {
+            if evs.iter().any(|e| matches!(e, FnEvent::Path { .. })) {
+                evs.push(FnEvent::Type {
+                    va: fva,
+                    target: target.clone(),
+                    from_methodspec: true,
+                });
+            }
+        }
+    }
+
+    // Build conservative function summaries before call propagation.
+    let fn_unique_types = summarize_function_types(&fn_events, &marker_targets);
+
+    // Enrich functions that contain Path literals using forward `call` targets
+    // (regular + closed generic helpers) and direct method ownership.
     let path_fn_vas: Vec<u64> = fn_events
         .iter()
         .filter(|(_, evs)| evs.iter().any(|ev| matches!(ev, FnEvent::Path { .. })))
         .map(|(&va, _)| va)
         .collect();
-    for fva in path_fn_vas {
+    for &fva in &path_fn_vas {
         if let Some(m) = method_owner_by_va.get(&fva) {
             if let Some(own_target) = td_to_target.get(&m.typedef_index) {
                 if !fn_unique_types.contains_key(&fva) {
@@ -339,8 +385,10 @@ pub fn extract_root_rules(
                 continue;
             };
             let callee = follow_jmps(ctx.pe, raw_callee, 4);
-            let callee_target = fn_unique_types
+            let callee_target = generic_target_by_va
                 .get(&callee)
+                .or_else(|| generic_target_by_va.get(&raw_callee))
+                .or_else(|| fn_unique_types.get(&callee))
                 .or_else(|| fn_unique_types.get(&raw_callee))
                 .cloned()
                 .or_else(|| {
@@ -351,16 +399,115 @@ pub fn extract_root_rules(
                         .cloned()
                 });
             if let Some(target) = callee_target {
+                let from_ms = generic_target_by_va.contains_key(&callee)
+                    || generic_target_by_va.contains_key(&raw_callee);
                 call_events.push(FnEvent::Type {
                     va: ins.ip(),
                     target,
-                    from_methodspec: false,
+                    from_methodspec: from_ms,
                 });
             }
         }
         if !call_events.is_empty() {
             if let Some(evs) = fn_events.get_mut(&fva) {
                 evs.extend(call_events);
+            }
+        }
+    }
+
+    // Reverse call propagation: if a single-target Type-bearing function calls a
+    // Path-only helper (e.g. `GetPath() => "SkillData"`), bind the caller's target to it.
+    let path_only_vas: HashSet<u64> = fn_events
+        .iter()
+        .filter(|(_, evs)| {
+            evs.iter().any(|e| matches!(e, FnEvent::Path { .. }))
+                && !evs.iter().any(|e| matches!(e, FnEvent::Type { .. }))
+        })
+        .map(|(&va, _)| va)
+        .collect();
+    if !path_only_vas.is_empty() {
+        let mut caller_votes: HashMap<u64, HashSet<String>> = HashMap::new();
+        let updated_unique = summarize_function_types(&fn_events, &marker_targets);
+        for (&caller_va, caller_target) in &updated_unique {
+            let Some(bounds) = pdata.bounds(ctx.pe, caller_va) else {
+                continue;
+            };
+            let len = (bounds.end_va - bounds.begin_va).min(32 * 1024) as usize;
+            let Some(bytes) = ctx.pe.slice_va(bounds.begin_va, len) else {
+                continue;
+            };
+            for ins in decode_slice(bounds.begin_va, bytes) {
+                if !matches!(ins.flow_control(), FlowControl::Call) {
+                    continue;
+                }
+                let Some(raw_callee) = near_branch_target(&ins) else {
+                    continue;
+                };
+                let callee = follow_jmps(ctx.pe, raw_callee, 4);
+                let target_fn_va = pdata
+                    .bounds(ctx.pe, callee)
+                    .map(|b| b.begin_va)
+                    .unwrap_or(callee);
+                if path_only_vas.contains(&target_fn_va) {
+                    caller_votes
+                        .entry(target_fn_va)
+                        .or_default()
+                        .insert(caller_target.clone());
+                }
+            }
+        }
+        for (callee_va, callers) in caller_votes {
+            if callers.len() == 1 {
+                let target = callers.into_iter().next().unwrap();
+                if let Some(evs) = fn_events.get_mut(&callee_va) {
+                    evs.push(FnEvent::Type {
+                        va: callee_va,
+                        target,
+                        from_methodspec: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // Class-wide context fallback for Path-only methods: check the owning TypeDef's
+    // base classes/interfaces (e.g. `SkillLoader : ConfigLoader<SkillData>`),
+    // sibling methods (e.g. `.cctor` path <-> `Load` deserializing `MissionAreaTable`),
+    // and fields referencing a single `serialize_marker` type.
+    if !method_owner_by_va.is_empty() || !generic_td_by_va.is_empty() {
+        let td_types =
+            summarize_typedef_targets(&fn_events, &method_owner_by_va, &generic_td_by_va);
+        let mut td_hierarchy_cache: HashMap<usize, Option<String>> = HashMap::new();
+        let unresolved_vas: Vec<u64> = fn_events
+            .iter()
+            .filter(|(_, evs)| {
+                evs.iter().any(|e| matches!(e, FnEvent::Path { .. }))
+                    && !evs.iter().any(|e| matches!(e, FnEvent::Type { .. }))
+            })
+            .map(|(&va, _)| va)
+            .collect();
+        for fva in unresolved_vas {
+            let td_opt = method_owner_by_va
+                .get(&fva)
+                .map(|m| m.typedef_index)
+                .or_else(|| generic_td_by_va.get(&fva).copied());
+            let Some(td_idx) = td_opt else {
+                continue;
+            };
+            let inferred = td_hierarchy_cache
+                .entry(td_idx)
+                .or_insert_with(|| {
+                    infer_typedef_root_target(ctx, td_idx, &lookup, td_types.get(&td_idx))
+                })
+                .clone();
+            if let Some(target) = inferred {
+                if let Some(evs) = fn_events.get_mut(&fva) {
+                    evs.push(FnEvent::Type {
+                        va: fva,
+                        target,
+                        from_methodspec: false,
+                    });
+                }
             }
         }
     }
@@ -381,14 +528,18 @@ fn summarize_function_types(
     let mut out = HashMap::new();
     for (&va, events) in fn_events {
         let mut distinct: HashSet<&str> = HashSet::new();
+        let mut path_count = 0usize;
         for ev in events {
-            if let FnEvent::Type { target, .. } = ev {
-                distinct.insert(target.as_str());
+            match ev {
+                FnEvent::Path { .. } => path_count += 1,
+                FnEvent::Type { target, .. } => {
+                    distinct.insert(target.as_str());
+                }
             }
         }
         if distinct.len() == 1 {
             out.insert(va, distinct.into_iter().next().unwrap().to_string());
-        } else if distinct.len() > 1 {
+        } else if path_count <= 1 && (2..=3).contains(&distinct.len()) {
             let markers: Vec<&str> = distinct
                 .into_iter()
                 .filter(|t| marker_targets.contains(*t))
@@ -401,28 +552,129 @@ fn summarize_function_types(
     out
 }
 
+fn summarize_typedef_targets(
+    fn_events: &HashMap<u64, Vec<FnEvent>>,
+    method_owner_by_va: &HashMap<u64, &MethodVa>,
+    generic_td_by_va: &HashMap<u64, usize>,
+) -> HashMap<usize, HashSet<String>> {
+    let mut out: HashMap<usize, HashSet<String>> = HashMap::new();
+    for (&va, events) in fn_events {
+        let Some(td_idx) = method_owner_by_va
+            .get(&va)
+            .map(|m| m.typedef_index)
+            .or_else(|| generic_td_by_va.get(&va).copied())
+        else {
+            continue;
+        };
+        for ev in events {
+            if let FnEvent::Type { target, .. } = ev {
+                out.entry(td_idx).or_default().insert(target.clone());
+            }
+        }
+    }
+    out
+}
+
+fn infer_typedef_root_target(
+    ctx: &mut Il2CppContext<'_>,
+    td_idx: usize,
+    lookup: &RootTargetLookup<'_>,
+    sibling_types: Option<&HashSet<String>>,
+) -> Option<String> {
+    if let Some(target) = lookup.td_to_target.get(&td_idx) {
+        return Some(target.clone());
+    }
+
+    // 1. Sibling methods on the same TypeDef (`.cctor` path <-> `Load` MethodSpec).
+    if let Some(sib) = sibling_types {
+        if sib.len() == 1 {
+            return sib.iter().next().cloned();
+        }
+        let marker_sib: Vec<&String> = sib
+            .iter()
+            .filter(|t| lookup.marker_targets.contains(t.as_str()))
+            .collect();
+        if marker_sib.len() == 1 && sib.len() <= 4 {
+            return Some(marker_sib[0].clone());
+        }
+    }
+
+    // 2. Generic base class / interfaces (`SkillLoader : ConfigLoader<SkillData>`).
+    let td = ctx.meta.type_defs.get(td_idx).cloned()?;
+    let mut hier_candidates = HashSet::new();
+    if td.parent_index >= 0 {
+        if let Ok(pt) = ctx.ts.type_at_index(td.parent_index) {
+            if TypeEnum::from_u8(pt.type_enum()) == TypeEnum::GenericInst {
+                if let Ok(name) = ctx.ts.name_of_type(pt, 0) {
+                    collect_targets_in_type_name(&name, lookup, &mut hier_candidates, 0);
+                }
+            }
+        }
+    }
+    for iface_idx in ctx.meta.interfaces_of(&td) {
+        if let Ok(it) = ctx.ts.type_at_index(iface_idx) {
+            if TypeEnum::from_u8(it.type_enum()) == TypeEnum::GenericInst {
+                if let Ok(name) = ctx.ts.name_of_type(it, 0) {
+                    collect_targets_in_type_name(&name, lookup, &mut hier_candidates, 0);
+                }
+            }
+        }
+    }
+    if let Some(t) = pick_single_or_marker_target(hier_candidates, lookup.marker_targets) {
+        return Some(t);
+    }
+
+    // 3. Field types of `td_idx` referencing a unique `serialize_marker` target.
+    if td.field_count > 0 && td.field_index >= 0 {
+        let mut field_markers = HashSet::new();
+        let start = td.field_index as usize;
+        let end = (start + td.field_count as usize).min(ctx.meta.fields.len());
+        for f in &ctx.meta.fields[start..end] {
+            if let Ok(ft) = ctx.ts.type_at_index(f.type_index) {
+                if let Ok(name) = ctx.ts.name_of_type(ft, 0) {
+                    let mut tmp = HashSet::new();
+                    collect_targets_in_type_name(&name, lookup, &mut tmp, 0);
+                    for cand in tmp {
+                        if lookup.marker_targets.contains(&cand) {
+                            field_markers.insert(cand);
+                        }
+                    }
+                }
+            }
+        }
+        if field_markers.len() == 1 {
+            return field_markers.into_iter().next();
+        }
+    }
+
+    None
+}
+
 fn tally_function_votes(
     events: &mut [FnEvent],
     marker_targets: &HashSet<String>,
     votes: &mut HashMap<PathKind, HashMap<String, u32>>,
 ) {
     let mut distinct_types: HashSet<&str> = HashSet::new();
-    let mut has_path = false;
+    let mut distinct_paths: HashSet<&Vec<PathKind>> = HashSet::new();
     for ev in events.iter() {
         match ev {
-            FnEvent::Path { .. } => has_path = true,
+            FnEvent::Path { candidates, .. } => {
+                distinct_paths.insert(candidates);
+            }
             FnEvent::Type { target, .. } => {
                 distinct_types.insert(target.as_str());
             }
         }
     }
-    if !has_path || distinct_types.is_empty() {
+    if distinct_paths.is_empty() || distinct_types.is_empty() {
         return;
     }
 
-    let unique_fn_target = if distinct_types.len() == 1 {
+    let path_count = distinct_paths.len();
+    let unique_fn_target = if path_count == 1 && distinct_types.len() == 1 {
         Some(distinct_types.iter().next().copied().unwrap().to_string())
-    } else {
+    } else if path_count == 1 && distinct_types.len() <= 3 {
         let mut marker_iter = distinct_types
             .iter()
             .copied()
@@ -431,8 +683,11 @@ fn tally_function_votes(
             (Some(only), None) => Some(only.to_string()),
             _ => None,
         }
+    } else {
+        None
     };
     drop(distinct_types);
+    drop(distinct_paths);
 
     events.sort_by_key(|ev| match ev {
         FnEvent::Path { va, .. } | FnEvent::Type { va, .. } => *va,
@@ -447,8 +702,6 @@ fn tally_function_votes(
             continue;
         };
 
-        // Bound search by adjacent distinct Path VAs so sequential table
-        // registrations inside a single Init function do not cross-contaminate.
         let prev_path_va = events[..i]
             .iter()
             .rev()
@@ -478,13 +731,14 @@ fn tally_function_votes(
         if chosen.is_none() {
             let wide_lo = pva.saturating_sub(64);
             let wide_hi = pva.saturating_add(192);
-            chosen = pick_window_target(events, *pva, wide_lo, wide_hi, marker_targets);
+            chosen = pick_window_target(events, *pva, wide_lo, wide_hi, marker_targets)
+                .map(|(t, w, _)| (t, w, false));
         }
         if chosen.is_none() {
-            chosen = unique_fn_target.as_ref().map(|t| (t.clone(), 2));
+            chosen = unique_fn_target.as_ref().map(|t| (t.clone(), 2, false));
         }
 
-        let Some((target, base_weight)) = chosen else {
+        let Some((target, base_weight, strong_local_ms)) = chosen else {
             continue;
         };
         let weight = base_weight + u32::from(marker_targets.contains(&target)) * 2;
@@ -492,6 +746,20 @@ fn tally_function_votes(
             match cand {
                 PathKind::BareStem(stem) => {
                     if target_mentions_token(&target, stem) {
+                        for expanded in [
+                            PathKind::Basename(stem.clone()),
+                            PathKind::DirPrefix(stem.clone()),
+                        ] {
+                            *votes
+                                .entry(expanded)
+                                .or_default()
+                                .entry(target.clone())
+                                .or_insert(0) += weight;
+                        }
+                    }
+                }
+                PathKind::BareSuffixToken(stem) => {
+                    if strong_local_ms || shares_meaningful_token(stem, &target) {
                         for expanded in [
                             PathKind::Basename(stem.clone()),
                             PathKind::DirPrefix(stem.clone()),
@@ -522,8 +790,8 @@ fn pick_window_target(
     lo_va: u64,
     hi_va: u64,
     marker_targets: &HashSet<String>,
-) -> Option<(String, u32)> {
-    let mut scores: HashMap<&str, u32> = HashMap::new();
+) -> Option<(String, u32, bool)> {
+    let mut scores: HashMap<&str, (u32, bool)> = HashMap::new();
     for ev in events {
         let FnEvent::Type {
             va: tva,
@@ -549,30 +817,35 @@ fn pick_window_target(
             } else {
                 0
             };
-        *scores.entry(target.as_str()).or_insert(0) += weight;
+        let entry = scores.entry(target.as_str()).or_insert((0, false));
+        entry.0 += weight;
+        if *from_methodspec && *tva >= pva {
+            entry.1 = true;
+        }
     }
 
     if scores.is_empty() {
         return None;
     }
     if scores.len() == 1 {
-        let (&t, &w) = scores.iter().next().unwrap();
-        return Some((t.to_string(), w));
+        let (&t, &(w, ms)) = scores.iter().next().unwrap();
+        return Some((t.to_string(), w, ms));
     }
 
-    let markers: Vec<(&str, u32)> = scores
+    let markers: Vec<(&str, u32, bool)> = scores
         .iter()
         .filter(|(t, _)| marker_targets.contains(**t))
-        .map(|(&t, &w)| (t, w))
+        .map(|(&t, &(w, ms))| (t, w, ms))
         .collect();
     if markers.len() == 1 {
-        return Some((markers[0].0.to_string(), markers[0].1));
+        return Some((markers[0].0.to_string(), markers[0].1, markers[0].2));
     }
 
-    let mut ranked: Vec<(&str, u32)> = scores.into_iter().collect();
+    let mut ranked: Vec<(&str, u32, bool)> =
+        scores.into_iter().map(|(t, (w, ms))| (t, w, ms)).collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     if ranked[0].1 >= ranked[1].1.saturating_mul(2) {
-        Some((ranked[0].0.to_string(), ranked[0].1))
+        Some((ranked[0].0.to_string(), ranked[0].1, ranked[0].2))
     } else {
         None
     }
@@ -601,7 +874,7 @@ fn finalize_root_rules(
             PathKind::Basename(b) => {
                 rules.basenames.insert(b, winner);
             }
-            PathKind::BareStem(_) => {}
+            PathKind::BareSuffixToken(_) | PathKind::BareStem(_) => {}
         }
     }
     rules
@@ -747,6 +1020,48 @@ fn target_mentions_token(target: &str, token: &str) -> bool {
     lower_leaf.contains(&lower_tok)
 }
 
+fn shares_meaningful_token(stem: &str, target: &str) -> bool {
+    let stem_tokens = split_identifier_tokens(stem);
+    let target_tokens = split_identifier_tokens(target);
+    for t in stem_tokens {
+        if t.len() >= 4 && !TOKEN_STOPWORDS.contains(&t.as_str()) && target_tokens.contains(&t) {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_identifier_tokens(s: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut cur = String::new();
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let ch = b as char;
+        if !ch.is_ascii_alphanumeric() {
+            if cur.len() >= 2 {
+                out.insert(cur.to_ascii_lowercase());
+            }
+            cur.clear();
+            continue;
+        }
+        if !cur.is_empty() && ch.is_ascii_uppercase() {
+            let prev_lower = bytes[i - 1].is_ascii_lowercase();
+            let next_lower = i + 1 < bytes.len() && bytes[i + 1].is_ascii_lowercase();
+            if prev_lower || next_lower {
+                if cur.len() >= 2 {
+                    out.insert(cur.to_ascii_lowercase());
+                }
+                cur.clear();
+            }
+        }
+        cur.push(ch);
+    }
+    if cur.len() >= 2 {
+        out.insert(cur.to_ascii_lowercase());
+    }
+    out
+}
+
 fn classify_path_literal(raw: &str) -> Option<Vec<PathKind>> {
     let trimmed = raw.trim();
     if trimmed.len() < 3 || trimmed.len() > 160 {
@@ -777,11 +1092,6 @@ fn classify_path_literal(raw: &str) -> Option<Vec<PathKind>> {
         return None;
     }
 
-    // Template / format strings: preserve suffixes after `{...}` / `%...` via `PathPattern`
-    // (`NavMesh/{0}/LunaArea.json` -> `NavMesh/*/LunaArea`,
-    // `LevelGenForRuntime/FactoryChapterSimpleData/FactoryChapterSimpleData_{0}.json` ->
-    // `LevelGenForRuntime/FactoryChapterSimpleData/FactoryChapterSimpleData_*`).
-    // Only pure trailing wildcard directories (`SpawnerConfig/{0}.json`) become `DirPrefix`.
     if s.contains('{') || s.contains('%') {
         return classify_template_path(s);
     }
@@ -815,13 +1125,18 @@ fn classify_path_literal(raw: &str) -> Option<Vec<PathKind>> {
     }
 
     if is_valid_segment(s) {
-        if s.len() >= 5 && STEM_SUFFIXES.iter().any(|suf| s.ends_with(suf)) {
-            return Some(vec![
-                PathKind::Basename(s.to_string()),
-                PathKind::DirPrefix(s.to_string()),
-            ]);
+        // Underscore filename prefix literals passed to `string.Concat` (`anim_cfg_`,
+        // `data_npc_montage_`, `data_int_`) match at arbitrary subfolder depth.
+        if s.ends_with('_')
+            && s.len() >= 5
+            && s.bytes().filter(|b| b.is_ascii_alphanumeric()).count() >= 4
+        {
+            return Some(vec![PathKind::PathPattern(format!("**/{s}*"))]);
         }
-        if s.len() >= 4 && s.as_bytes()[0].is_ascii_uppercase() {
+        if s.len() >= 5 && STEM_SUFFIXES.iter().any(|suf| s.ends_with(suf)) {
+            return Some(vec![PathKind::BareSuffixToken(s.to_string())]);
+        }
+        if s.len() >= 5 {
             return Some(vec![PathKind::BareStem(s.to_string())]);
         }
     }
@@ -855,7 +1170,11 @@ fn classify_template_path(s: &str) -> Option<Vec<PathKind>> {
         return None;
     }
 
-    // Pure trailing wildcard directory segments (`Dir/*`, `Dir/Sub/*/*`).
+    // Single-segment pattern with prefix (`anim_cfg_*`, `data_npc_montage_*`) matches any folder depth.
+    if segments.len() == 1 {
+        return Some(vec![PathKind::PathPattern(format!("**/{glob}"))]);
+    }
+
     if let Some(first_wild) = segments.iter().position(|seg| seg.contains('*')) {
         if first_wild > 0 && segments[first_wild..].iter().all(|seg| *seg == "*") {
             let dir = segments[..first_wild].join("/");

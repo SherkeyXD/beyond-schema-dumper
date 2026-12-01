@@ -131,6 +131,15 @@ fn apply_collection_encodings(
                     continue;
                 }
             }
+            if let wire::WireKind::Dictionary { key, value } = wire::classify(&member.ty) {
+                if unmanaged.contains_key(&value)
+                    && wrapper_targets.contains(&value)
+                    && native.dict_formatter_pairs.contains(&(key, value))
+                {
+                    member.collection_encoding = Some(CollectionEncoding::Formatter);
+                    continue;
+                }
+            }
             let mut nested_elems = Vec::new();
             collect_nested_collection_elems(&member.ty, &mut nested_elems);
             for elem in nested_elems {
